@@ -255,8 +255,15 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
     # at least as many. Neither count decreases along a branch, so the first
     # complete plan has the fewest of both.
     def _tie_break_key(self):
-        return (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
-                len(self.agenda))
+        # Cached on the (frozen) node: Bindings.commitments() walks every
+        # binding node. Stored in __dict__ directly, so it is not a field and
+        # takes no part in __eq__ or __hash__.
+        key = self.__dict__.get("_tie_break_key_cache")
+        if key is None:
+            key = (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
+                   len(self.agenda))
+            self.__dict__["_tie_break_key_cache"] = key
+        return key
 
 
 class DeferredFlawType(Enum):

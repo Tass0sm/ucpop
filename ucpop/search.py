@@ -110,6 +110,29 @@ def user_guided_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
     return None, search_tree
 
 
+class _QueueEntry:
+    """A node in the search queue. Queue entries are (rank, entry) pairs, so
+    nodes of equal rank are compared as entries: never equal (the queue
+    holds no two equal nodes, so this matches comparing the nodes, without
+    their field-by-field __eq__), and ordered by the node's own __lt__.
+    This keeps the order of the search exactly as when nodes were queued
+    directly. Breaking ties first-in first-out instead, with an insertion
+    counter, would be cheaper but changes which plan is found on some
+    problems."""
+    __slots__ = ("node",)
+
+    def __init__(self, node):
+        self.node = node
+
+    def __eq__(self, other):
+        return self is other
+
+    __hash__ = object.__hash__
+
+    def __lt__(self, other):
+        return self.node < other.node
+
+
 def best_first_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
     """perform best first search starting from the initial state in the graph
     induced by initial_state and daughters_fn, terminating according to goal_p,
@@ -120,7 +143,7 @@ def best_first_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
 
     # priority queue for next plans to explore, along with set for faster
     # membership testing
-    search_queue = [(0, initial_state)]
+    search_queue = [(0, _QueueEntry(initial_state))]
     search_queue_set = set([initial_state])
 
     # tree recording parent relationships
@@ -134,7 +157,8 @@ def best_first_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
     while search_queue and limit > 0:
 
         # get the next best node to explore
-        _, current = heapq.heappop(search_queue)
+        _, entry = heapq.heappop(search_queue)
+        current = entry.node
         search_queue_set -= {current}
 
         logger.info(f"Exploring: {current}")
@@ -170,7 +194,7 @@ def best_first_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
                 continue
             else:
                 search_tree[child] = (current, extras | common_extras)
-                heapq.heappush(search_queue, (rank, child))
+                heapq.heappush(search_queue, (rank, _QueueEntry(child)))
                 search_queue_set |= {child}
 
     print("Search Terminated")
