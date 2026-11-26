@@ -98,7 +98,7 @@ class PCOPSearchNode(DisjunctiveLinkNode, UCPOPSearchNode):
         """As in UCPOP, but only the instance of a universally quantified
         effect is fixed: the threat's other codesignations are not committed."""
         a_t, link, effect = addressed_threat
-        unifier = most_general_unification(~link.condition, link.step_c.id, effect, a_t.id, self.plan.bindings)
+        unifier = most_general_unification(link.condition, link.step_c.id, effect, a_t.id, self.plan.bindings, negate=True)
         instance = [(x, y, eq) for x, y, eq in unifier if isinstance(y, UniversalVar)]
         plan, constraints, antecedent, pairs = self._instantiate(effect, a_t.id, instance)
 

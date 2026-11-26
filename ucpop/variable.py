@@ -4,7 +4,6 @@ from typing import FrozenSet, Union, Tuple, Optional
 
 from unified_planning.model import OperatorKind, Effect, FNode, Type
 
-from ucpop.utils import effect_to_conjunct
 
 
 @dataclass(eq=True, frozen=True)
@@ -276,24 +275,48 @@ class Bindings:
         nodes[ry] = rep_y.update(noncodesignation=rep_y.noncodesignation | {rx})
 
 
-def most_general_unification(q: FNode, q_step_id: int, r: Union[FNode, Effect], r_step_id: int, bindings: Bindings = {}) -> Optional[Unifier]:
+# (literal, positive, atom) for each literal FNode or Effect seen so far, keyed
+# by id. Holding the literal itself keeps its id from being reused, and the
+# entry is checked against it on lookup.
+_literals: dict[int, tuple] = {}
+
+
+def _literal(x: Union[FNode, Effect]) -> Tuple[bool, FNode]:
+    """X as (positive, atom): an Effect stands for its fluent := value (a
+    literal FNode for its own value) and atom is X without its negation.
+    Computed once per FNode or Effect, i.e. once per effect of an action
+    schema and per condition, so negations are never rebuilt in the hot loop:
+    building `~x` goes through unified-planning's expression manager."""
+    entry = _literals.get(id(x))
+    if entry is None or entry[0] is not x:
+        if isinstance(x, Effect):
+            positive, atom = x.value.is_true(), x.fluent
+        elif x.is_not():
+            # unified-planning simplifies Not(Not(a)) to a, so atom is no Not
+            positive, atom = False, x.arg(0)
+        else:
+            positive, atom = True, x
+        entry = (x, positive, atom)
+        if len(_literals) > 100_000:
+            _literals.clear()
+        _literals[id(x)] = entry
+    return entry[1], entry[2]
+
+
+def most_general_unification(q: FNode, q_step_id: int, r: Union[FNode, Effect], r_step_id: int, bindings: Bindings = {},
+                             negate: bool = False) -> Optional[Unifier]:
     """Test if the parameterized effect R from step STEP_ID can be unified with
-    the condition Q under constraints imposed by BINDINGS. If r is an FNode, its
-    interpreted as r := True.
+    the condition Q (its negation if NEGATE) under constraints imposed by
+    BINDINGS. If r is an FNode, its interpreted as r := True.
     """
-
-    if isinstance(r, Effect):
-        r = effect_to_conjunct(r)
-
-    if q.is_not() != r.is_not():
+    q_positive, q_atom = _literal(q)
+    r_positive, r_atom = _literal(r)
+    # ~Q has Q's atom and the other sign
+    if (q_positive != negate) != r_positive:
         return None
 
-    if q.is_not() and r.is_not():
-        q = ~q
-        r = ~r
-
-    if q.fluent() == r.fluent():
-        return unify_args(q.args, q_step_id, r.args, r_step_id, bindings)
+    if q_atom.fluent() == r_atom.fluent():
+        return unify_args(q_atom.args, q_step_id, r_atom.args, r_step_id, bindings)
     else:
         return None
 

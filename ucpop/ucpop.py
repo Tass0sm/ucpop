@@ -108,7 +108,7 @@ class UCPOPSearchNode(POP3SearchNode):
 
     def with_confrontation(self, addressed_threat):
         a_t, link, effect = addressed_threat
-        unifier = most_general_unification(~link.condition, link.step_c.id, effect, a_t.id, self.plan.bindings)
+        unifier = most_general_unification(link.condition, link.step_c.id, effect, a_t.id, self.plan.bindings, negate=True)
         plan, constraints, antecedent, instance = self._instantiate(effect, a_t.id, unifier)
 
         new_plan = replace(plan, bindings=plan.bindings.union(new_constraints=constraints))

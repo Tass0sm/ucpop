@@ -355,7 +355,7 @@ class PartialActionPlan(BasePlan):
             return False
 
         for effect in step.effects:
-            unifier = most_general_unification(~link.condition, link.step_c.id, effect, step.id, self.bindings)
+            unifier = most_general_unification(link.condition, link.step_c.id, effect, step.id, self.bindings, negate=True)
             if unifier is not None and len(unifier) == 0:
                 return True
 
@@ -385,7 +385,7 @@ class POP3Plan(PartialActionPlan):
         for effect in step.effects:
             if (step.id, effect) in self.disabled:
                 continue
-            unifier = most_general_unification(~link.condition, link.step_c.id, effect, step.id, self.bindings)
+            unifier = most_general_unification(link.condition, link.step_c.id, effect, step.id, self.bindings, negate=True)
             if unifier is not None and len(unifier) == 0:
                 threats.append(effect)
         return threats
@@ -419,7 +419,7 @@ class UCPOPPlan(POP3Plan):
 
         threats = []
         for effect in step.effects:
-            unifier = most_general_unification(~link.condition, link.step_c.id, effect, step.id, self.bindings)
+            unifier = most_general_unification(link.condition, link.step_c.id, effect, step.id, self.bindings, negate=True)
             if unifier is None:
                 continue
             ordinary, instance = split_universal(unifier)
@@ -533,7 +533,7 @@ class PCOPPlan(UCPOPPlan):
         knight, i.e. the producer of another link for the same condition and
         consumer that holds then too. The result includes the codesignations
         under which LINK holds."""
-        unifier = most_general_unification(~link.condition, link.step_c.id, effect, step.id, self.bindings)
+        unifier = most_general_unification(link.condition, link.step_c.id, effect, step.id, self.bindings, negate=True)
         if unifier is None:
             return None
         ordinary, instance = split_universal(unifier)
