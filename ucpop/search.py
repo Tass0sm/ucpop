@@ -74,12 +74,12 @@ def user_guided_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
         _, current, _ = search_queue[selection]
         search_queue = []
 
-        logger.info(f"Exploring: {current}")
+        logger.info("Exploring: %s", current)
         # try:
         #     logger.info(f"Plan: {current.plan.to_partial_order_plan()}")
         # except nx.NetworkXUnfeasible:
         #     print("NODE HAS A CYCLE!")
-        logger.info(f"Threats: {current.threats}")
+        logger.info("Threats: %s", current.threats)
 
         # if its the goal, end the search and return it
         if goal_p(current):
@@ -161,12 +161,12 @@ def best_first_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
         current = entry.node
         search_queue_set -= {current}
 
-        logger.info(f"Exploring: {current}")
+        logger.info("Exploring: %s", current)
         # try:
         #     logger.info(f"Plan: {current.plan.to_partial_order_plan()}")
         # except nx.NetworkXUnfeasible:
         #     print("NODE HAS A CYCLE!")
-        logger.info(f"Threats: {current.threats}")
+        logger.info("Threats: %s", current.threats)
 
         # if its the goal, end the search and return it
         if goal_p(current):
@@ -223,12 +223,12 @@ def depth_first_search(initial_state, daughters_fn, goal_p, rank_fn, limit):
         current = search_stack.pop()
         search_queue_set -= {current}
 
-        logger.info(f"Exploring: {current}")
+        logger.info("Exploring: %s", current)
         try:
             logger.info(f"Plan: {current.plan.to_partial_order_plan()}")
         except nx.NetworkXUnfeasible:
             print("NODE HAS A CYCLE!")
-        logger.info(f"Threats: {current.threats}")
+        logger.info("Threats: %s", current.threats)
 
         # if its the goal, end the search and return it
         if goal_p(current):
