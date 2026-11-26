@@ -3,6 +3,7 @@ optimization can be checked to return exactly the same plans faster.
 
     bench_pcop.py pick-place N [--profile FILE]   n robots x n items
     bench_pcop.py cases                           every scripts/test_planners.py problem
+    --check-threats                               assert the node's threats equal a full recomputation
 
 Each run prints one JSON line: problem, planner, outcome (solved / no plan),
 seconds, expansions (flaws refined), search path length and a fingerprint of
@@ -25,7 +26,7 @@ from unified_planning.shortcuts import BoolType, Fluent, InstantaneousAction, Ob
 
 import ucpop
 from ucpop.pcop import PCOP
-from ucpop.pop3 import POP3
+from ucpop.pop3 import POP3, POP3SearchNode
 from ucpop.ucpop import UCPOP
 from ucpop.variable import Var
 
@@ -92,12 +93,22 @@ def fingerprint(plan) -> str:
     return hashlib.sha1(repr(parts).encode()).hexdigest()[:12]
 
 
-def run(planner_class, problem, profile=None):
+def run(planner_class, problem, profile=None, check_threats=False):
     """Solve PROBLEM and return the JSON record, counting expansions by
-    wrapping the planner's flaw refinement."""
+    wrapping the planner's flaw refinement. With CHECK_THREATS, every child's
+    threats are also recomputed from scratch, as POP3SearchNode._make does,
+    and must equal those the node class found (e.g. incrementally)."""
     expansions = 0
 
     class Counting(planner_class):
+        if check_threats and hasattr(planner_class, "node_class"):
+            class node_class(planner_class.node_class):
+                def _make(self, plan, agenda):
+                    node = super()._make(plan, agenda)
+                    full = POP3SearchNode._make.__func__(type(self), plan, agenda)
+                    assert node.threats == full.threats, node.threats ^ full.threats
+                    return node
+
         def _get_daughter_nodes_for_flaw(self, *args):
             nonlocal expansions
             expansions += 1
@@ -132,13 +143,15 @@ if __name__ == '__main__':
     pp.add_argument('n', type=int)
     pp.add_argument('--planner', default='PCOP', choices=['PCOP', 'UCPOP'])
     pp.add_argument('--profile')
-    sub.add_parser('cases')
+    pp.add_argument('--check-threats', action='store_true', help='compare with threats recomputed from scratch (slow)')
+    cases = sub.add_parser('cases')
+    cases.add_argument('--check-threats', action='store_true')
     args = parser.parse_args()
 
     print(f"# ucpop from {os.path.dirname(ucpop.__file__)}", file=sys.stderr)
     if args.cmd == 'pick-place':
         planner = {'PCOP': PCOP, 'UCPOP': UCPOP}[args.planner]
-        print(json.dumps(run(planner, pick_place(args.n, args.n), args.profile)), flush=True)
+        print(json.dumps(run(planner, pick_place(args.n, args.n), args.profile, args.check_threats)), flush=True)
     else:
         sys.path.insert(0, os.path.dirname(__file__))
         import test_planners as t
@@ -147,4 +160,4 @@ if __name__ == '__main__':
                        t.chmod, t.blocks_clear_free, t.battery, t.battery_one, t.battery_uncharged, t.paint, t.pick_place]
         for planner, problems in [(POP3, pop3), (UCPOP, rest), (PCOP, rest)]:
             for make in problems:
-                print(json.dumps(run(planner, make())), flush=True)
+                print(json.dumps(run(planner, make(), check_threats=args.check_threats)), flush=True)

@@ -90,6 +90,36 @@ class DisjunctiveLinking:
 class PCOPSearchNode(DisjunctiveLinkNode, UCPOPSearchNode):
     plan: Plan
 
+    def _make(self, plan: Plan, agenda):
+        """The child of this node with PLAN, a refinement of this node's
+        plan, and AGENDA. As POP3SearchNode._make, but the threats are found
+        incrementally instead of over every link, step and effect.
+
+        A refinement only adds steps, links, (conditional) orderings,
+        binding constraints and disabled effects, and none of these turns a
+        possible threat that threat_condition ruled out back into one: the
+        unifier, the codesignations it needs and the ordering only get more
+        constrained, and white knights and disabled effects only accumulate.
+        So the threats of PLAN are those of this node that still hold, plus
+        those of the new links (from any step) and of the new steps (to the
+        old links). This does not hold for UCPOP's forced threats, which
+        appear as variables get bound, so only PCOP finds threats this way."""
+        old = self.plan
+
+        def threats_of(steps, links):
+            return {(step, link, effect)
+                    for link in links
+                    for step in steps
+                    for effect in step.effects
+                    if plan.threat_condition(step, link, effect) is not None}
+
+        new_links = plan.links - old.links
+        new_steps = [s for s in plan.steps if s.id > old.highest_id]
+        threats = {t for t in self.threats if plan.threat_condition(*t) is not None}
+        threats |= threats_of(plan.steps, new_links)
+        threats |= threats_of(new_steps, plan.links - new_links)
+        return type(self)(plan, agenda, frozenset(threats))
+
     def with_new_constraint(self, first_id: int, second_id: int, addressed_threat, condition=frozenset()):
         new_plan = self.plan.with_new_constraint(first_id, second_id, condition)
         return self._make(new_plan, self.agenda), { "note": f"adding {first_id}->{second_id} if {_show_condition(condition)} because {addressed_threat[0]} threatens {addressed_threat[1]}" }
