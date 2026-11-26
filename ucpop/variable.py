@@ -1,4 +1,4 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from frozendict import frozendict
 from typing import FrozenSet, Union, Tuple, Optional
 
@@ -47,6 +47,9 @@ class Bindings:
     # each disjunction is a set of alternative conjunctions of constraints,
     # at least one of which must hold
     disjunctions: frozenset[frozenset[frozenset[tuple[Symbol, Symbol, bool]]]] = frozenset()
+    # most_general_unification's results under these bindings. init=False so
+    # that dataclasses.replace gives each new Bindings an empty memo.
+    _unifiers: dict = field(default_factory=dict, init=False, compare=False, hash=False, repr=False)
 
     @classmethod
     def empty(cls):
@@ -159,7 +162,8 @@ class Bindings:
     @staticmethod
     def _get_repr(nodes: dict, x: Symbol) -> Tuple[Symbol, BindingNode]:
         root = Bindings._find(nodes, x)
-        return root, nodes.get(root, Bindings._make_node(x))
+        node = nodes.get(root)
+        return root, node if node is not None else Bindings._make_node(x)
 
     @staticmethod
     def _can_unify(nodes: dict, x: Symbol, y: Symbol) -> Optional[Unifier]:
@@ -303,22 +307,93 @@ def _literal(x: Union[FNode, Effect]) -> Tuple[bool, FNode]:
     return entry[1], entry[2]
 
 
+# The part of a unification that does not depend on the bindings, for each
+# (id(q), q step, id(r), r step, negate): None if Q and R can never unify
+# (sign, fluent or a universal variable's type differ), else a tuple of
+# (x, y, universal) terms to match left to right. Each entry holds Q and R
+# themselves, so their ids cannot be reused while it exists.
+_patterns: dict[tuple, tuple] = {}
+
+
+def _pattern(q, q_step_id: int, r, r_step_id: int, negate: bool):
+    key = (id(q), q_step_id, id(r), r_step_id, negate)
+    entry = _patterns.get(key)
+    if entry is not None and entry[0] is q and entry[1] is r:
+        return entry[2]
+
+    pattern = None
+    q_positive, q_atom = _literal(q)
+    r_positive, r_atom = _literal(r)
+    # ~Q has Q's atom and the other sign
+    if (q_positive != negate) == r_positive and q_atom.fluent() == r_atom.fluent():
+        pattern = []
+        # the term each universal variable has been unified with so far
+        instance = {}
+        for x, y in zip(q_atom.args, r_atom.args):
+            x = to_symbol(x, q_step_id)
+            y = to_symbol(y, r_step_id)
+            if isinstance(x, UniversalVar):
+                x, y = y, x
+            if isinstance(y, UniversalVar):
+                if y in instance:
+                    # a repeated universal variable must match the same term
+                    y = instance[y]
+                elif y.type.is_compatible(x.type):
+                    instance[y] = x
+                    pattern.append((x, y, True))
+                    continue
+                else:
+                    pattern = None
+                    break
+            pattern.append((x, y, False))
+        if pattern is not None:
+            pattern = tuple(pattern)
+
+    if len(_patterns) > 1_000_000:
+        _patterns.clear()
+    _patterns[key] = (q, r, pattern)
+    return pattern
+
+
 def most_general_unification(q: FNode, q_step_id: int, r: Union[FNode, Effect], r_step_id: int, bindings: Bindings = {},
                              negate: bool = False) -> Optional[Unifier]:
     """Test if the parameterized effect R from step STEP_ID can be unified with
     the condition Q (its negation if NEGATE) under constraints imposed by
     BINDINGS. If r is an FNode, its interpreted as r := True.
-    """
-    q_positive, q_atom = _literal(q)
-    r_positive, r_atom = _literal(r)
-    # ~Q has Q's atom and the other sign
-    if (q_positive != negate) != r_positive:
-        return None
 
-    if q_atom.fluent() == r_atom.fluent():
-        return unify_args(q_atom.args, q_step_id, r_atom.args, r_step_id, bindings)
-    else:
+    Memoized in two parts: the syntactic pattern once per (Q, R, step ids,
+    NEGATE), and the result once per pattern and Bindings object. Bindings are
+    immutable (every change makes a new object with an empty memo), so the
+    object itself is a sound version of the union-find state."""
+    pattern = _pattern(q, q_step_id, r, r_step_id, negate)
+    if pattern is None:
         return None
+    if not isinstance(bindings, Bindings):
+        result = _unify_pattern(pattern, bindings)
+        return None if result is None else list(result)
+
+    # keyed by id(pattern); the entry holds the pattern so the id stays its own
+    memo = bindings._unifiers
+    entry = memo.get(id(pattern))
+    if entry is None or entry[0] is not pattern:
+        entry = (pattern, _unify_pattern(pattern, bindings))
+        memo[id(pattern)] = entry
+    # a fresh list, since callers may extend the unifiers they get
+    return None if entry[1] is None else list(entry[1])
+
+
+def _unify_pattern(pattern, bindings) -> Optional[Unifier]:
+    result = []
+    for x, y, universal in pattern:
+        if universal:
+            result.append((x, y, True))
+            continue
+        can_unify, unifier = bindings.can_unify(x, y)
+        if can_unify:
+            result.extend(unifier)
+        else:
+            return None
+    return tuple(result)
 
 
 def to_symbol(x: FNode, step_id: int) -> Symbol:
@@ -329,37 +404,6 @@ def to_symbol(x: FNode, step_id: int) -> Symbol:
     elif x.node_type == OperatorKind.OBJECT_EXP:
         return x.constant_value()
     return x
-
-
-def unify_args(q_args: tuple[FNode, ...], q_step_id: int, r_args: tuple[FNode, ...], r_step_id: int, bindings) -> Optional[Unifier]:
-    result = []
-    # the term each universal variable has been unified with so far
-    instance = {}
-
-    for x, y in zip(q_args, r_args):
-        x = to_symbol(x, q_step_id)
-        y = to_symbol(y, r_step_id)
-
-        if isinstance(x, UniversalVar):
-            x, y = y, x
-        if isinstance(y, UniversalVar):
-            if y in instance:
-                # a repeated universal variable must match the same term
-                y = instance[y]
-            elif y.type.is_compatible(x.type):
-                instance[y] = x
-                result.append((x, y, True))
-                continue
-            else:
-                return None
-
-        can_unify, unifier = bindings.can_unify(x, y)
-        if can_unify:
-            result.extend(unifier)
-        else:
-            return None
-
-    return result
 
 
 def split_universal(unifier: Unifier) -> Tuple[Unifier, dict[UniversalVar, Symbol]]:
