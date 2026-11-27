@@ -510,6 +510,17 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
         return key
 
 
+# Optional, on top of the steps + h ranking: a forward check on static
+# goals. An open goal on a fluent no action changes (e.g. `reaches`) can only be linked
+# from the initial step. Bindings only tighten and no step adds a static fact, so if no
+# initial fact can be linked now, none ever can and the node is dead. Such children are
+# dropped when generated instead of each costing an expansion later. The search spent 1,340
+# of 1,947 `reaches` expansions on them at table_handover n=4. Only dead nodes are
+# dropped, so the plan found should match the one without the check (checked, not assumed).
+# False switches the check off.
+STATIC_PRUNE = True
+
+
 class DeferredFlawType(Enum):
     UNPROTECTABLE = 0
 
@@ -531,6 +542,10 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         # Children are built with cls/type(self), so they keep this subclass and its heuristic.
         self._node_cls = type("DeferredSearchNode", (DeferredSearchNode,), {"_h": AddHeuristic(problem)})
         self._unprotectable = lru_cache(maxsize=None)(self._unprotectable_supports)
+        # Fluents no action changes (e.g. `reaches`): only the initial step can support them.
+        self._static_cache = {}             # (goal, step id, bindings) -> linkable (see _static_dead)
+        self._start_index = {}              # fluent -> initial step's effects on it (see _start_effects)
+        self._static = {f.name for f in problem.fluents} - {e.fluent.fluent().name for a in problem.actions for e in a.effects}
 
     def _create_initial_node(self) -> DeferredSearchNode:
         start_step = PlanStep(id=0, effects=initial_values_to_conjuncts(self.problem.initial_values))
@@ -579,8 +594,54 @@ class DeferredPOP(DisjunctiveLinking, POP3):
 
     def _get_daughter_nodes_for_flaw(self, node: DeferredSearchNode, flaw_type: Enum, flaw):
         if flaw_type == DeferredFlawType.UNPROTECTABLE:
-            return self._get_daughter_nodes_for_unprotectable(node, flaw)
-        return super()._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
+            children = self._get_daughter_nodes_for_unprotectable(node, flaw)
+        else:
+            children = super()._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
+        if STATIC_PRUNE:
+            children = [c for c in children if not self._static_dead(c[0])]
+        return children
+
+    def _static_dead(self, node: DeferredSearchNode) -> bool:
+        """True if an open goal on a static fluent has no way to be linked
+        under NODE's bindings, i.e. expanding it would give no children.
+        Same steps as POP3._get_daughter_nodes_for_opencond, restricted to
+        what can match a static goal: an existing link, or the initial
+        step's facts of that fluent (no action, so no other step, adds one)."""
+        start = None
+        for q, step in node.agenda:
+            if not (q.is_fluent_exp() and q.fluent().name in self._static):
+                continue
+            if any(l.condition == q and l.step_c.id == step.id for l in node.plan.links):
+                continue
+            # Linkability depends only on the goal and the bindings (the initial
+            # step never changes), so the answer is cached on exactly those.
+            key = (q, step.id, node.plan.bindings)
+            if key not in self._static_cache:
+                start = start or next(s for s in node.plan.steps if s.id == 0)
+                self._static_cache[key] = self._static_linkable(node, start, q, step)
+            if not self._static_cache[key]:
+                return True
+        return False
+
+    def _static_linkable(self, node, start, q, step) -> bool:
+        """Whether static goal Q of STEP gets any child from the initial step."""
+        matches = []
+        for e in self._start_effects(start, q.fluent().name):
+            u = most_general_unification(q, step.id, e, 0, node.plan.bindings)
+            if u is not None:
+                matches.append((e, u))
+        if not matches:
+            return False
+        if any(not u for _, u in matches):
+            return True                  # links with no commitment
+        return bool(self._link_children(node, matches, lambda e, u: node.with_reused_step(start, q, step, e, u)))
+
+    def _start_effects(self, start, fluent):
+        """The initial step's effects on FLUENT, in _effect_sort_key order."""
+        if fluent not in self._start_index:
+            self._start_index[fluent] = [e for e in sorted(start.effects, key=_effect_sort_key)
+                                         if e.is_fluent_exp() and e.fluent().name == fluent]
+        return self._start_index[fluent]
 
     def _get_daughter_nodes_for_unprotectable(self, node: DeferredSearchNode, supports):
         """A new step establishing one of the preconditions of SUPPORTS."""
