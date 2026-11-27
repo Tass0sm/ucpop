@@ -475,7 +475,12 @@ def _num_orderings(plan: Plan) -> int:
 #   "tb": (steps, orderings, commitments, h, agenda): h only breaks ties, so
 #         the first complete plan still has the fewest steps.
 #   "f":  (steps + h, orderings, commitments, agenda): VHPOP's A*-style form.
-#         h is not admissible, so plans may have more steps.
+#         h is not admissible (it adds up subgoal costs), so this form gives
+#         NO guarantee about the returned plan: not the fewest steps, and not
+#         the fewest orderings or commitments either, since those now only
+#         break ties in steps + h. The argument in the comment on
+#         _tie_break_key holds for "tb" only. Completeness is unaffected: h
+#         only reorders the queue.
 RANKING = "f"
 
 
@@ -488,6 +493,7 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
     def _make(cls, plan: Plan, agenda):
         return cls(plan, agenda, frozenset())
 
+    # With RANKING == "tb" (for "f" see the comment on RANKING: no guarantee):
     # Fewest steps, then fewest orderings, then fewest binding commitments.
     # An ordering, e.g. one a causal link adds, only removes executions, so
     # of two plans with the same steps the one with fewer orderings admits
