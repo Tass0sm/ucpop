@@ -285,7 +285,11 @@ class _Encoding:
     order, as z3.And/z3.Or over the formula would give: z3 hash-conses
     terms, so the solver sees the same input and returns the same cores."""
 
-    def __init__(self, plan: Plan, formula: tuple[Support, ...], problem: Problem):
+    def __init__(self, plan: Plan, formula: tuple[Support, ...], problem: Problem, track: bool = True):
+        """With TRACK false, the supports are asserted plainly rather than
+        tracked by support{i} literals, which z3 solves several times
+        faster (it can preprocess); tracked_solver() then gives a solver
+        whose unsat cores name the supports."""
         self.plan, self.problem = plan, problem
         self.index = {o: i for i, o in enumerate(problem.all_objects)}
         self.variables = {}
@@ -305,8 +309,22 @@ class _Encoding:
         for disjunction in bindings.disjunctions:
             self.solver.add(z3.Or([self.condition(a) for a in disjunction]))
 
-        for i, sp in enumerate(formula):
-            self.solver.assert_and_track(self.support(sp), z3.Bool(f"support{i}"))
+        if track:
+            for i, sp in enumerate(formula):
+                self.solver.assert_and_track(self.support(sp), z3.Bool(f"support{i}"))
+        else:
+            self._supports = [self.support(sp) for sp in formula]
+            self._base = list(self.solver.assertions())     # incl. the domains support() added
+            self.solver.add(*self._supports)
+
+    def tracked_solver(self) -> z3.Solver:
+        """A solver for an encoding built with TRACK false, with the same
+        constraints but each support tracked by a support{i} literal."""
+        solver = z3.Solver()
+        solver.add(*self._base)
+        for i, term in enumerate(self._supports):
+            solver.assert_and_track(term, z3.Bool(f"support{i}"))
+        return solver
 
     def value(self, x):
         term = self._values.get(x)
@@ -480,6 +498,15 @@ class DeferredFlawType(Enum):
     UNPROTECTABLE = 0
 
 
+# Formulas with at least this many clobberer terms are first checked without
+# tracked supports. z3 then preprocesses them, and on pick_place n=16..20 that
+# check plus the core-finding one (if unsat) beats the tracked check alone;
+# on small formulas (handoff: < 100 terms, almost all unsat) setting up a
+# second solver costs more than it saves. Measured crossover: between
+# pick_place n=12 (2,904 terms) and n=16 (7,200).
+_PLAIN_FIRST = 4000
+
+
 class DeferredPOP(DisjunctiveLinking, POP3):
 
     def __init__(self, problem: Problem):
@@ -505,9 +532,17 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         orderings alone are unsatisfiable, e.g. a link bound a variable
         against a disjunctive binding."""
         formula = compile_formula(plan)
-        solver = _Encoding(plan, formula, self.problem).solver
-        if solver.check() == z3.sat:
-            return None
+        if sum(len(e.clobberers) for sp in formula for e in sp.establishers) < _PLAIN_FIRST:
+            solver = _Encoding(plan, formula, self.problem).solver
+            if solver.check() == z3.sat:
+                return None
+        else:   # large: satisfiability first, untracked; tracked only for a core
+            encoding = _Encoding(plan, formula, self.problem, track=False)
+            if encoding.solver.check() == z3.sat:
+                return None
+            solver = encoding.tracked_solver()
+            if solver.check() == z3.sat:
+                raise RuntimeError("z3 disagrees with itself on the plan's formula")
         core = {str(b) for b in solver.unsat_core()}
         return tuple(sp for i, sp in enumerate(formula) if f"support{i}" in core)
 
