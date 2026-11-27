@@ -549,6 +549,7 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         self._node_cls = type("DeferredSearchNode", (DeferredSearchNode,), {"_h": AddHeuristic(problem)})
         self._unprotectable = lru_cache(maxsize=None)(self._unprotectable_supports)
         # Fluents no action changes (e.g. `reaches`): only the initial step can support them.
+        self.static_dropped = 0             # children dropped by the static forward check (see below)
         self._static_cache = {}             # (goal, step id, bindings) -> linkable (see _static_dead)
         self._start_index = {}              # fluent -> initial step's effects on it (see _start_effects)
         self._static = {f.name for f in problem.fluents} - {e.fluent.fluent().name for a in problem.actions for e in a.effects}
@@ -604,7 +605,12 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         else:
             children = super()._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
         if STATIC_PRUNE:
-            children = [c for c in children if not self._static_dead(c[0])]
+            kept = [c for c in children if not self._static_dead(c[0])]
+            # Dropped children never reach the search, so its limit (children
+            # generated) doesn't see them. They are counted here so that a caller
+            # can hold this variant to the same budget as one without the check.
+            self.static_dropped += len(children) - len(kept)
+            children = kept
         return children
 
     def _static_dead(self, node: DeferredSearchNode) -> bool:
