@@ -276,7 +276,13 @@ def holds(formula: tuple[Support, ...], value, position) -> bool:
 
 class _Encoding:
     """FORMULA as z3 constraints, with a time for each step of PLAN and an
-    integer for each unbound variable, indexing the objects of PROBLEM."""
+    integer for each unbound variable, indexing the objects of PROBLEM.
+
+    The terms are built through z3's C API and each is built once per
+    encoding (values, conditions, orderings and clobberer protections are
+    cached), but they are the same terms, created and asserted in the same
+    order, as z3.And/z3.Or over the formula would give: z3 hash-conses
+    terms, so the solver sees the same input and returns the same cores."""
 
     def __init__(self, plan: Plan, formula: tuple[Support, ...], problem: Problem):
         self.plan, self.problem = plan, problem
@@ -284,10 +290,12 @@ class _Encoding:
         self.variables = {}
         self.solver = z3.Solver()
         self.time = {s.id: z3.Int(f"t{s.id}") for s in plan.steps}
+        self._ctx = z3.main_ctx()
+        self._values, self._conditions, self._before, self._protections = {}, {}, {}, {}
 
         self.solver.add(z3.Distinct(*self.time.values()))
         for u, vs in plan.adj_list.items():
-            self.solver.add(*(self.time[u] < self.time[v] for v in vs if v != u))
+            self.solver.add(*(self._lt(u, v) for v in vs if v != u))
 
         bindings = plan.bindings
         for x, node in bindings.nodes.items():
@@ -300,24 +308,75 @@ class _Encoding:
             self.solver.assert_and_track(self.support(sp), z3.Bool(f"support{i}"))
 
     def value(self, x):
-        bindings = self.plan.bindings
-        root = bindings.find(x)
-        if (constant := bindings.get_grounding(root)) is not None:
-            return z3.IntVal(self.index[constant])
-        if root not in self.variables:
-            v = self.variables[root] = z3.Int(f"{root.name}{root.num}")
-            self.solver.add(z3.Or([v == self.index[o] for o in self.problem.objects(root.type)]))
-        return self.variables[root]
+        term = self._values.get(x)
+        if term is None:
+            bindings = self.plan.bindings
+            root = bindings.find(x)
+            if (constant := bindings.get_grounding(root)) is not None:
+                term = z3.IntVal(self.index[constant])
+            else:
+                if root not in self.variables:
+                    v = self.variables[root] = z3.Int(f"{root.name}{root.num}")
+                    self.solver.add(z3.Or([v == self.index[o] for o in self.problem.objects(root.type)]))
+                term = self.variables[root]
+            self._values[x] = term
+        return term
+
+    def _app(self, mk, terms):
+        """z3.And/z3.Or (MK = Z3_mk_and/Z3_mk_or) of z3 terms, without the
+        Python API's argument checks."""
+        args = (z3.Ast * len(terms))()
+        for i, a in enumerate(terms):
+            args[i] = a.as_ast()
+        return z3.BoolRef(mk(self._ctx.ref(), len(terms), args), self._ctx)
+
+    def _lt(self, u: int, v: int):
+        """time[u] < time[v]"""
+        term = self._before.get((u, v))
+        if term is None:
+            term = self._before[(u, v)] = z3.BoolRef(
+                z3.Z3_mk_lt(self._ctx.ref(), self.time[u].as_ast(), self.time[v].as_ast()), self._ctx)
+        return term
 
     def condition(self, condition):
-        return z3.And([(self.value(x) == self.value(y)) if eq else (self.value(x) != self.value(y)) for x, y, eq in condition])
+        # cached per condition object (formula conditions are shared frozensets)
+        hit = self._conditions.get(id(condition))
+        if hit is not None and hit[0] is condition:
+            return hit[1]
+        ref, terms = self._ctx.ref(), []
+        for x, y, eq in condition:
+            a, b = self.value(x), self.value(y)
+            # Python tries b's == / != first when b's class is a subclass of
+            # a's (an IntVal against an Int), so the original built (= b a)
+            if type(b) is not type(a) and isinstance(b, type(a)):
+                a, b = b, a
+            a, b = a.as_ast(), b.as_ast()
+            if eq:
+                terms.append(z3.BoolRef(z3.Z3_mk_eq(ref, a, b), self._ctx))
+            else:       # x != y is Distinct(x, y) in z3's Python API
+                pair = (z3.Ast * 2)(a, b)
+                terms.append(z3.BoolRef(z3.Z3_mk_distinct(ref, 2, pair), self._ctx))
+        term = self._app(z3.Z3_mk_and, terms)
+        if isinstance(condition, frozenset):
+            self._conditions[id(condition)] = (condition, term)
+        return term
+
+    def _protection(self, k: Clobberer, e: int, c: int):
+        """Not(condition of K) or K before E or K after C."""
+        hit = self._protections.get((id(k), e, c))
+        if hit is not None and hit[0] is k:
+            return hit[1]
+        negated = z3.BoolRef(z3.Z3_mk_not(self._ctx.ref(), self.condition(k.condition).as_ast()), self._ctx)
+        term = self._app(z3.Z3_mk_or, [negated, self._lt(k.step, e), self._lt(c, k.step)])
+        self._protections[(id(k), e, c)] = (k, term)
+        return term
 
     def support(self, sp: Support):
-        t = self.time
-        return z3.Or([z3.And(self.condition(e.condition), t[e.step] < t[sp.step],
-                             *(z3.Or(z3.Not(self.condition(k.condition)), t[k.step] < t[e.step], t[sp.step] < t[k.step])
-                               for k in e.clobberers))
-                      for e in sp.establishers])
+        c = sp.step
+        return self._app(z3.Z3_mk_or, [
+            self._app(z3.Z3_mk_and, [self.condition(e.condition), self._lt(e.step, c),
+                                     *(self._protection(k, e.step, c) for k in e.clobberers)])
+            for e in sp.establishers])
 
 
 def ground(plan: Plan, problem: Problem, keep=lambda v: False) -> Plan:
