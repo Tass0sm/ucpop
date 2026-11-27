@@ -37,13 +37,13 @@ from functools import lru_cache
 
 import z3
 from frozendict import frozendict
-from unified_planning.model import FNode, Problem
+from unified_planning.model import Effect, FNode, Problem
 
 from ucpop.classes import PlanStep, POP3Plan as Plan
 from ucpop.pcop import DisjunctiveLinkNode, DisjunctiveLinking
 from ucpop.pop3 import POP3, POP3SearchNode, _effect_sort_key
-from ucpop.utils import initial_values_to_conjuncts
-from ucpop.variable import Bindings, Var, most_general_unification
+from ucpop.utils import effect_to_conjunct, initial_values_to_conjuncts
+from ucpop.variable import Bindings, Var, most_general_unification, unify_args
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,69 @@ class Support:
     establishers: tuple[Establisher, ...]
 
 
+class _Order:
+    """possibly_before/possibly_between of PLAN on step ids, as in BasePlan,
+    with each step's descendants found once per plan instead of by a DFS per
+    query."""
+
+    def __init__(self, plan: Plan):
+        self.adj = plan.adj_list
+        self._reach = {}
+
+    def reach(self, u: int) -> set:
+        """U and every step after it."""
+        r = self._reach.get(u)
+        if r is None:
+            r, stack = set(), [u]
+            while stack:
+                x = stack.pop()
+                if x not in r:
+                    r.add(x)
+                    stack.extend(self.adj.get(x, ()))
+            self._reach[u] = r
+        return r
+
+    def before(self, a: int, b: int) -> bool:
+        """BasePlan.possibly_before(step a, step b)."""
+        if a == b or a == -1 or b == 0:
+            return False
+        if a == 0 or b == -1:
+            return True
+        return b in self.adj and a not in self.reach(b)
+
+    def after(self, a: int, b: int) -> bool:
+        """BasePlan.possibly_after(step a, step b)."""
+        if a == b or a == 0 or b == -1:
+            return False
+        if a == -1 or b == 0:
+            return True
+        return a in self.adj and b not in self.reach(a)
+
+
+# step.action (or the start step's effects) -> (that object, its literals)
+_LITERALS = {}
+
+
+def _literals(step: PlanStep) -> tuple:
+    """(positive, fluent, args) for each effect of STEP, in _effect_sort_key
+    order, the order compile_formula always visited them in. Cached per
+    action, since all its steps have the same effects."""
+    key = step.action if step.action is not None else step.effects
+    hit = _LITERALS.get(id(key))
+    if hit is not None and hit[0] is key:
+        return hit[1]
+    out = []
+    for e in sorted(step.effects, key=_effect_sort_key):
+        lit = effect_to_conjunct(e) if isinstance(e, Effect) else e
+        positive = not lit.is_not()
+        atom = lit if positive else lit.arg(0)
+        if not atom.is_fluent_exp():
+            raise ValueError(f"effect {e} of step {step.id} is not a literal")
+        out.append((positive, atom.fluent(), atom.args))
+    _LITERALS[id(key)] = (key, tuple(out))
+    return _LITERALS[id(key)][1]
+
+
 # TODO: merge establishers from the same step whose clobberers are the
 # same into one, under the disjunction of their conditions. The initial
 # state gets one establisher per object (e.g. r = robot_k), each repeating
@@ -101,23 +164,41 @@ class Support:
 def compile_formula(plan: Plan) -> tuple[Support, ...]:
     """The formula, one Support for each precondition of each step that has
     a link. Establishers that cannot come before the step, and clobberers that
-    cannot come between, are left out."""
-    steps = sorted(plan.steps, key=lambda s: s.id)
+    cannot come between, are left out.
+
+    Same result as unifying the condition with every effect of every step
+    (most_general_unification), but only effects of the condition's fluent
+    are tried: effects are indexed by (polarity, fluent). A condition's
+    clobbering effects don't depend on the establisher, so they are unified
+    once per support, and orderings are looked up in _Order."""
+    order = _Order(plan)
+    bindings = plan.bindings
+    # (positive, fluent) -> [(step, args)], by step id then effect order
+    index = {}
+    for s in sorted(plan.steps, key=lambda s: s.id):
+        for positive, fluent, args in _literals(s):
+            index.setdefault((positive, fluent), []).append((s, args))
+
     supports = []
     for q, c in sorted({(link.condition, link.step_c) for link in plan.links}, key=lambda p: (p[1].id, p[0].node_id)):
+        positive = not q.is_not()
+        atom = q if positive else q.arg(0)
+        # the effects unifying with not q, and under what (any establisher)
+        clobbering = [(t, k) for t, t_args in index.get((not positive, atom.fluent()), ())
+                      if t.id not in (c.id, 0, -1)
+                      and (k := unify_args(atom.args, c.id, t_args, t.id, bindings)) is not None]
+        clobberers_after = {}       # establisher step id -> its clobberers
         establishers = []
-        for s in steps:
-            if s.id in (c.id, -1) or not plan.possibly_before(s, c):
+        for s, s_args in index.get((positive, atom.fluent()), ()):
+            if s.id in (c.id, -1) or not order.before(s.id, c.id):
                 continue
-            for e in sorted(s.effects, key=_effect_sort_key):
-                if (unifier := most_general_unification(q, c.id, e, s.id, plan.bindings)) is None:
-                    continue
-                clobberers = tuple(Clobberer(t.id, frozenset(k))
-                                   for t in steps
-                                   if t.id not in (s.id, c.id, 0, -1) and plan.possibly_between(t, s, c)
-                                   for e_t in sorted(t.effects, key=_effect_sort_key)
-                                   if (k := most_general_unification(~q, c.id, e_t, t.id, plan.bindings)) is not None)
-                establishers.append(Establisher(s.id, frozenset(unifier), clobberers))
+            if (unifier := unify_args(atom.args, c.id, s_args, s.id, bindings)) is None:
+                continue
+            if (clobberers := clobberers_after.get(s.id)) is None:
+                clobberers = clobberers_after[s.id] = tuple(
+                    Clobberer(t.id, frozenset(k)) for t, k in clobbering
+                    if t.id != s.id and order.after(t.id, s.id) and order.before(t.id, c.id))
+            establishers.append(Establisher(s.id, frozenset(unifier), clobberers))
         supports.append(Support(q, c.id, tuple(establishers)))
     return tuple(supports)
 
