@@ -40,6 +40,7 @@ from frozendict import frozendict
 from unified_planning.model import Effect, FNode, Problem
 
 from ucpop.classes import PlanStep, POP3Plan as Plan
+from ucpop.heuristic import AddHeuristic
 from ucpop.pcop import DisjunctiveLinkNode, DisjunctiveLinking
 from ucpop.pop3 import POP3, POP3SearchNode, _effect_sort_key
 from ucpop.utils import effect_to_conjunct, initial_values_to_conjuncts
@@ -469,9 +470,19 @@ def _num_orderings(plan: Plan) -> int:
     return sum(1 for u, vs in plan.adj_list.items() if u not in (0, -1) for v in vs if v not in (0, -1))
 
 
+# Where the additive heuristic h (ucpop/heuristic.py) enters
+# the ranking key.
+#   "tb": (steps, orderings, commitments, h, agenda): h only breaks ties, so
+#         the first complete plan still has the fewest steps.
+#   "f":  (steps + h, orderings, commitments, agenda): VHPOP's A*-style form.
+#         h is not admissible, so plans may have more steps.
+RANKING = "tb"
+
+
 @dataclass(eq=True, frozen=True)
 class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
     plan: Plan
+    _h = None       # set per planner on a subclass (DeferredPOP.__init__); not a dataclass field
 
     @classmethod
     def _make(cls, plan: Plan, agenda):
@@ -488,8 +499,13 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
         # takes no part in __eq__ or __hash__.
         key = self.__dict__.get("_tie_break_key_cache")
         if key is None:
-            key = (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
-                   len(self.agenda))
+            h = type(self)._h(self) if type(self)._h is not None else 0
+            if RANKING == "f":
+                key = (len(self.plan.steps) + h, _num_orderings(self.plan), self.plan.bindings.commitments(),
+                       len(self.agenda))
+            else:
+                key = (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
+                       h, len(self.agenda))
             self.__dict__["_tie_break_key_cache"] = key
         return key
 
@@ -512,6 +528,8 @@ class DeferredPOP(DisjunctiveLinking, POP3):
     def __init__(self, problem: Problem):
         check_supported(problem)
         super().__init__(problem)
+        # Children are built with cls/type(self), so they keep this subclass and its heuristic.
+        self._node_cls = type("DeferredSearchNode", (DeferredSearchNode,), {"_h": AddHeuristic(problem)})
         self._unprotectable = lru_cache(maxsize=None)(self._unprotectable_supports)
 
     def _create_initial_node(self) -> DeferredSearchNode:
@@ -521,7 +539,7 @@ class DeferredPOP(DisjunctiveLinking, POP3):
                     adj_list=frozendict({0: frozenset({-1})}),
                     bindings=Bindings.empty(),
                     links=frozenset())
-        return DeferredSearchNode(plan, frozenset((q, end_step) for q in end_step.preconditions), frozenset())
+        return self._node_cls(plan, frozenset((q, end_step) for q in end_step.preconditions), frozenset())
 
     def formula(self, plan: Plan) -> tuple[Support, ...]:
         return compile_formula(plan)
