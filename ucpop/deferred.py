@@ -476,7 +476,7 @@ def _num_orderings(plan: Plan) -> int:
 #         the first complete plan still has the fewest steps.
 #   "f":  (steps + h, orderings, commitments, agenda): VHPOP's A*-style form.
 #         h is not admissible, so plans may have more steps.
-RANKING = "tb"
+RANKING = "f"
 
 
 @dataclass(eq=True, frozen=True)
