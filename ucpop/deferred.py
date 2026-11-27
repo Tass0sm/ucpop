@@ -212,12 +212,13 @@ class _Views:
         return result
 
 
-# TODO: merge establishers from the same step whose clobberers are the
-# same into one, under the disjunction of their conditions. The initial
-# state gets one establisher per object (e.g. r = robot_k), each repeating
-# the same clobberers, so the formula grows about n^3 on n-robot
-# pick-and-place (50k clobberer terms at n = 30, where z3 takes 25s);
-# merging should cut it by about a factor of n.
+# Establishers from the same step whose clobberers are the same are merged
+# into one, under the disjunction of their conditions, in the z3 encoding
+# (_Encoding.support); the formula itself keeps one per unifier, since
+# holds, show_plan and compile_orderings read each condition as a
+# conjunction. The initial state gets one establisher per object (e.g.
+# r = robot_k), each repeating the same clobberers, so the encoding grew
+# about n^3 on n-robot pick-and-place.
 def compile_formula(plan: Plan) -> tuple[Support, ...]:
     """The formula, one Support for each precondition of each step that has
     a link. Establishers that cannot come before the step, and clobberers that
@@ -372,11 +373,23 @@ class _Encoding:
         return term
 
     def support(self, sp: Support):
+        """One of the establishers applies. Establishers from the same step
+        with the same clobberers (e.g. the start step's, one per object a
+        variable may be) are merged into one, under the disjunction of their
+        conditions: Or_i(C_i and T) is encoded as Or_i(C_i) and T, so the
+        ordering and protection terms T appear once per step instead of
+        once per establisher (Tassos's TODO above compile_formula)."""
         c = sp.step
-        return self._app(z3.Z3_mk_or, [
-            self._app(z3.Z3_mk_and, [self.condition(e.condition), self._lt(e.step, c),
-                                     *(self._protection(k, e.step, c) for k in e.clobberers)])
-            for e in sp.establishers])
+        groups = {}     # (step, clobberers) -> conditions, in first-seen order
+        for e in sp.establishers:
+            groups.setdefault((e.step, e.clobberers), []).append(e.condition)
+        terms = []
+        for (step, clobberers), conditions in groups.items():
+            condition = (self.condition(conditions[0]) if len(conditions) == 1 else
+                         self._app(z3.Z3_mk_or, [self.condition(k) for k in conditions]))
+            terms.append(self._app(z3.Z3_mk_and, [condition, self._lt(step, c),
+                                                  *(self._protection(k, step, c) for k in clobberers)]))
+        return self._app(z3.Z3_mk_or, terms)
 
 
 def ground(plan: Plan, problem: Problem, keep=lambda v: False) -> Plan:
