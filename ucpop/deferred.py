@@ -43,7 +43,7 @@ from ucpop.classes import PlanStep, POP3Plan as Plan
 from ucpop.pcop import DisjunctiveLinkNode, DisjunctiveLinking
 from ucpop.pop3 import POP3, POP3SearchNode, _effect_sort_key
 from ucpop.utils import effect_to_conjunct, initial_values_to_conjuncts
-from ucpop.variable import Bindings, Var, most_general_unification, unify_args
+from ucpop.variable import Bindings, UniversalVar, Var, most_general_unification, to_symbol, unify_args
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +136,7 @@ _LITERALS = {}
 
 
 def _literals(step: PlanStep) -> tuple:
-    """(positive, fluent, args) for each effect of STEP, in _effect_sort_key
+    """(positive, fluent, atom) for each effect of STEP, in _effect_sort_key
     order, the order compile_formula always visited them in. Cached per
     action, since all its steps have the same effects."""
     key = step.action if step.action is not None else step.effects
@@ -150,9 +150,66 @@ def _literals(step: PlanStep) -> tuple:
         atom = lit if positive else lit.arg(0)
         if not atom.is_fluent_exp():
             raise ValueError(f"effect {e} of step {step.id} is not a literal")
-        out.append((positive, atom.fluent(), atom.args))
+        out.append((positive, atom.fluent(), atom))
     _LITERALS[id(key)] = (key, tuple(out))
     return _LITERALS[id(key)][1]
+
+
+# (atom, step id) -> the atom's arguments as symbols (to_symbol)
+_SYMBOLS = {}
+
+
+def _symbols(atom: FNode, step_id: int) -> tuple | None:
+    """ATOM's arguments as ucpop symbols for step STEP_ID, or None if one is
+    a universally quantified variable (then unify_args does the work).
+    Cached across plans: it depends on nothing else."""
+    key = (atom, step_id)
+    syms = _SYMBOLS.get(key, False)
+    if syms is False:
+        syms = tuple(to_symbol(a, step_id) for a in atom.args)
+        if any(isinstance(x, UniversalVar) for x in syms):
+            syms = None
+        _SYMBOLS[key] = syms
+    return syms
+
+
+class _Views:
+    """For each symbol, (root, constant, noncodesignations) under BINDINGS,
+    as Bindings._get_repr finds them, looked up once per plan."""
+
+    def __init__(self, bindings: Bindings):
+        self.bindings = bindings
+        self.nodes = bindings.nodes
+        self.memo = {}
+
+    def __call__(self, x):
+        v = self.memo.get(x)
+        if v is None:
+            root = Bindings._find(self.nodes, x)
+            node = self.nodes.get(root)
+            if node is None:
+                node = Bindings._make_node(x)
+            v = self.memo[x] = (root, node.constant, node.noncodesignation)
+        return v
+
+    def unify(self, q: FNode, q_step_id: int, r: FNode, r_step_id: int):
+        """unify_args(q.args, q_step_id, r.args, r_step_id, bindings) for
+        atoms Q and R, with Bindings._can_unify on the cached views."""
+        xs, ys = _symbols(q, q_step_id), _symbols(r, r_step_id)
+        if xs is None or ys is None:
+            return unify_args(q.args, q_step_id, r.args, r_step_id, self.bindings)
+        result = []
+        for x, y in zip(xs, ys):
+            rx, cx, nx = self(x)
+            ry, cy, ny = self(y)
+            if rx == ry:
+                continue
+            if cx and cy and cx != cy:
+                return None
+            if rx in ny or ry in nx:
+                return None
+            result.append((x, y, True))
+        return result
 
 
 # TODO: merge establishers from the same step whose clobberers are the
@@ -170,29 +227,29 @@ def compile_formula(plan: Plan) -> tuple[Support, ...]:
     (most_general_unification), but only effects of the condition's fluent
     are tried: effects are indexed by (polarity, fluent). A condition's
     clobbering effects don't depend on the establisher, so they are unified
-    once per support, and orderings are looked up in _Order."""
+    once per support, and orderings are looked up in _Order. Each
+    variable's binding root is found once per plan (_Views)."""
     order = _Order(plan)
-    bindings = plan.bindings
-    # (positive, fluent) -> [(step, args)], by step id then effect order
+    views = _Views(plan.bindings)
+    # (positive, fluent) -> [(step, atom)], by step id then effect order
     index = {}
     for s in sorted(plan.steps, key=lambda s: s.id):
-        for positive, fluent, args in _literals(s):
-            index.setdefault((positive, fluent), []).append((s, args))
+        for positive, fluent, atom in _literals(s):
+            index.setdefault((positive, fluent), []).append((s, atom))
 
     supports = []
     for q, c in sorted({(link.condition, link.step_c) for link in plan.links}, key=lambda p: (p[1].id, p[0].node_id)):
         positive = not q.is_not()
         atom = q if positive else q.arg(0)
         # the effects unifying with not q, and under what (any establisher)
-        clobbering = [(t, k) for t, t_args in index.get((not positive, atom.fluent()), ())
-                      if t.id not in (c.id, 0, -1)
-                      and (k := unify_args(atom.args, c.id, t_args, t.id, bindings)) is not None]
+        clobbering = [(t, k) for t, t_atom in index.get((not positive, atom.fluent()), ())
+                      if t.id not in (c.id, 0, -1) and (k := views.unify(atom, c.id, t_atom, t.id)) is not None]
         clobberers_after = {}       # establisher step id -> its clobberers
         establishers = []
-        for s, s_args in index.get((positive, atom.fluent()), ()):
+        for s, s_atom in index.get((positive, atom.fluent()), ()):
             if s.id in (c.id, -1) or not order.before(s.id, c.id):
                 continue
-            if (unifier := unify_args(atom.args, c.id, s_args, s.id, bindings)) is None:
+            if (unifier := views.unify(atom, c.id, s_atom, s.id)) is None:
                 continue
             if (clobberers := clobberers_after.get(s.id)) is None:
                 clobberers = clobberers_after[s.id] = tuple(
