@@ -20,8 +20,9 @@ and whoever executes it may pick any grounding and order satisfying them.
 A plan is complete when it has no open goals and the formula is satisfiable
 (checked with z3). When it is not, the preconditions in an unsatisfiable
 core get another establisher: a new step, since the existing ones already
-take part in the formula. Search prefers fewer steps, then fewer binding
-commitments. As in PCOP, a goal that several effects of one producer unify
+take part in the formula. Search prefers fewer steps, then fewer orderings,
+then fewer binding commitments: an ordering only removes executions, so
+links that need none (e.g. to the initial state) are preferred. As in PCOP, a goal that several effects of one producer unify
 with is linked under the disjunction of their unifiers.
 
 Only actions without conditional or universally quantified effects, and
@@ -234,6 +235,12 @@ def show_plan(plan: Plan, formula: tuple[Support, ...]) -> str:
     return "\n".join(lines)
 
 
+def _num_orderings(plan: Plan) -> int:
+    """The orderings between the plan's steps, not counting the start and
+    end steps."""
+    return sum(1 for u, vs in plan.adj_list.items() if u not in (0, -1) for v in vs if v not in (0, -1))
+
+
 @dataclass(eq=True, frozen=True)
 class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
     plan: Plan
@@ -242,16 +249,14 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
     def _make(cls, plan: Plan, agenda):
         return cls(plan, agenda, frozenset())
 
-    # TODO: rank open goals before commitments, i.e. (steps, open goals,
-    # commitments). Commitments accumulate along every branch (e.g. a
-    # Pick's start point is bound late), so an incomplete plan with an
-    # optional commitment can outrank the plan we want. With the current
-    # ranking, n-robot pick-and-place hits the search limit from n = 10;
-    # with open goals first, search is linear (4n nodes) and n = 20 takes
-    # 2.5s. That still finds the fewest steps first, but no longer the
-    # fewest commitments among them.
+    # Fewest steps, then fewest orderings, then fewest binding commitments.
+    # An ordering, e.g. one a causal link adds, only removes executions, so
+    # of two plans with the same steps the one with fewer orderings admits
+    # at least as many. Neither count decreases along a branch, so the first
+    # complete plan has the fewest of both.
     def _tie_break_key(self):
-        return (len(self.plan.steps), self.plan.bindings.commitments(), len(self.agenda))
+        return (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
+                len(self.agenda))
 
 
 class DeferredFlawType(Enum):
