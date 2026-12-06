@@ -527,6 +527,93 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
 STATIC_PRUNE = True
 
 
+# Optional, on top of the static forward check: an early test for
+# bindings that no grounding satisfies. Bindings misses two cases:
+#   - _propagate checks each alternative of a disjunctive binding on its own, so not
+#     that two disjunctions cannot hold together, e.g. on handoff n=3 one saying a robot
+#     is a left robot and another saying it is a right robot;
+#   - union(), which the links use, does not look at the disjunctions again, so a link
+#     that binds a variable can leave a disjunction with no alternative.
+# The planner finds either only once the agenda is empty, from z3 (an unsat core without
+# supports), and until then expands the node and everything below it: 39,896 of 40,000
+# children on handoff n=3 (scripts/handover_dead_ends.py --full).
+# _disjunctions_dead finds such bindings when the child is made, in plain Python, and
+# the child is dropped. Bindings only tighten below a node, so nothing below a dropped
+# node could have become a plan. The test is one-sided: it may miss dead bindings, and
+# must never report live ones (checked against z3 on the benchmark instances: none of
+# about 17,500 dropped children was satisfiable). Bindings is not changed. False disables it.
+BINDINGS_PRUNE = True
+
+
+def _disjunctions_dead(bindings: Bindings) -> bool:
+    """True if BINDINGS' disjunctions cannot all hold together. Sound, not
+    complete: an alternative is only ever discarded for a reason that rules
+    it out under every grounding.
+
+    First each alternative is checked against the bindings as they are now.
+    (Bindings does that when a disjunction is added and in assume(), but not
+    in union(), which the links use, so a later link can leave a disjunction
+    with no alternative unnoticed.) Then the alternatives are checked against
+    each other through their `variable = object` constraints (their pins): a
+    variable that every remaining alternative of a disjunction pins can only
+    take one of those objects; this is its domain, intersected over the
+    disjunctions. An alternative that pins a variable outside its domain
+    cannot hold and is removed, which may shrink other domains, and so on
+    until nothing changes. The bindings are dead if a disjunction is left
+    with no alternative."""
+    if not bindings.disjunctions:
+        return False
+    nodes = bindings.nodes
+    disjunctions = []
+    for disjunction in bindings.disjunctions:
+        alternatives = []
+        for alternative in disjunction:
+            pins = {}
+            for x, y, eq in alternative:
+                rx, node_x = Bindings._get_repr(nodes, x)
+                ry, node_y = Bindings._get_repr(nodes, y)
+                if rx == ry:
+                    if eq:
+                        continue
+                    break       # x != y, but they are already the same
+                if not eq:
+                    continue
+                if rx in node_y.noncodesignation or ry in node_x.noncodesignation:
+                    break       # x = y, but they are already different
+                if node_x.constant is not None and node_y.constant is not None:
+                    if node_x.constant != node_y.constant:
+                        break   # two different objects
+                    continue
+                if node_x.constant is None and node_y.constant is None:
+                    continue    # two variables: no pin
+                var, obj = (rx, node_y.constant) if node_x.constant is None else (ry, node_x.constant)
+                if pins.setdefault(var, obj) != obj:
+                    break       # pins one variable to two objects
+            else:
+                alternatives.append(pins)
+        if not alternatives:
+            return True
+        disjunctions.append(alternatives)
+    domains = {}                # variable -> the objects it may still take (absent: any)
+    changed = True
+    while changed:
+        changed = False
+        for i, alternatives in enumerate(disjunctions):
+            alive = [pins for pins in alternatives
+                     if all(obj in domains.get(var, (obj,)) for var, obj in pins.items())]
+            if not alive:
+                return True
+            if len(alive) < len(alternatives):
+                disjunctions[i], changed = alive, True
+            for var in set(alive[0]).intersection(*alive[1:]):
+                allowed = {pins[var] for pins in alive}
+                if var in domains:
+                    allowed &= domains[var]     # not empty: every alive alternative pins var inside it
+                if allowed != domains.get(var):
+                    domains[var], changed = allowed, True
+    return False
+
+
 class DeferredFlawType(Enum):
     UNPROTECTABLE = 0
 
@@ -550,6 +637,7 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         self._unprotectable = lru_cache(maxsize=None)(self._unprotectable_supports)
         # Fluents no action changes (e.g. `reaches`): only the initial step can support them.
         self.static_dropped = 0             # children dropped by the static forward check (see below)
+        self.bindings_dropped = 0           # children dropped by the bindings test (_disjunctions_dead)
         self._static_cache = {}             # (goal, step id, bindings) -> linkable (see _static_dead)
         self._start_index = {}              # fluent -> initial step's effects on it (see _start_effects)
         self._static = {f.name for f in problem.fluents} - {e.fluent.fluent().name for a in problem.actions for e in a.effects}
@@ -604,6 +692,12 @@ class DeferredPOP(DisjunctiveLinking, POP3):
             children = self._get_daughter_nodes_for_unprotectable(node, flaw)
         else:
             children = super()._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
+        if BINDINGS_PRUNE:
+            # Before the static check, which is the costlier of the two. Counted
+            # apart, and charged to the caller's budget like static_dropped.
+            kept = [c for c in children if not self._bindings_dead(c[0])]
+            self.bindings_dropped += len(children) - len(kept)
+            children = kept
         if STATIC_PRUNE:
             kept = [c for c in children if not self._static_dead(c[0])]
             # Dropped children never reach the search, so its limit (children
@@ -612,6 +706,10 @@ class DeferredPOP(DisjunctiveLinking, POP3):
             self.static_dropped += len(children) - len(kept)
             children = kept
         return children
+
+    def _bindings_dead(self, node: DeferredSearchNode) -> bool:
+        """True if NODE's disjunctive bindings cannot all hold (_disjunctions_dead)."""
+        return _disjunctions_dead(node.plan.bindings)
 
     def _static_dead(self, node: DeferredSearchNode) -> bool:
         """True if an open goal on a static fluent has no way to be linked
