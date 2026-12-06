@@ -564,15 +564,22 @@ def _disjunctions_dead(bindings: Bindings) -> bool:
     if not bindings.disjunctions:
         return False
     nodes = bindings.nodes
+    resolved = {}               # symbol -> (root, root's node): each symbol is looked up once
+
+    def resolve(x):
+        if (r := resolved.get(x)) is None:
+            r = resolved[x] = Bindings._get_repr(nodes, x)
+        return r
+
     disjunctions = []
     for disjunction in bindings.disjunctions:
         alternatives = []
         for alternative in disjunction:
             pins = {}
             for x, y, eq in alternative:
-                rx, node_x = Bindings._get_repr(nodes, x)
-                ry, node_y = Bindings._get_repr(nodes, y)
-                if rx == ry:
+                rx, node_x = resolve(x)
+                ry, node_y = resolve(y)
+                if rx is ry or rx == ry:
                     if eq:
                         continue
                     break       # x != y, but they are already the same
@@ -594,6 +601,8 @@ def _disjunctions_dead(bindings: Bindings) -> bool:
         if not alternatives:
             return True
         disjunctions.append(alternatives)
+    if len(disjunctions) < 2:
+        return False            # nothing for the alternatives to conflict with
     domains = {}                # variable -> the objects it may still take (absent: any)
     changed = True
     while changed:
