@@ -249,8 +249,13 @@ def compile_orderings(plan: Plan, formula: tuple[Support, ...], problem: Problem
     for v in sorted(bindings.unbound, key=lambda v: (v.num, v.name)):
         orderings.domains[v] = [o for o in problem.objects(v.type) if bindings.assume([(v, o, True)]) is not None]
         orderings.different |= {frozenset((v, w)) for w in bindings.nodes[v].noncodesignation if isinstance(w, Var)}
-    if any(len({x for a in d for x, y, _ in a if isinstance(bindings.find(x), Var)} |
-               {y for a in d for x, y, _ in a if isinstance(bindings.find(y), Var)}) > 1
+    # A variable bound to an object may still have a variable as its union-find
+    # root (e.g. after ground()), so "free" is tested by its grounding, and the
+    # free variables of a disjunction are counted by their roots.
+    def free(x):
+        return isinstance(x, Var) and bindings.get_grounding(x) is None
+
+    if any(len({bindings.find(s) for a in d for x, y, _ in a for s in (x, y) if free(s)}) > 1
            for d in bindings.disjunctions):
         raise ValueError("a disjunctive binding constrains several variables together")
 
