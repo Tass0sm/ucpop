@@ -505,7 +505,12 @@ class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
         # takes no part in __eq__ or __hash__.
         key = self.__dict__.get("_tie_break_key_cache")
         if key is None:
-            h = type(self)._h(self) if type(self)._h is not None else 0
+            if type(self)._h is None:
+                h = 0
+            elif DOMAIN_H:
+                h = type(self)._h(self, _node_domains(self))    # defined below; see DOMAIN_H
+            else:
+                h = type(self)._h(self)
             if RANKING == "f":
                 key = (len(self.plan.steps) + h, _num_orderings(self.plan), self.plan.bindings.commitments(),
                        len(self.agenda))
@@ -545,10 +550,14 @@ STATIC_PRUNE = True
 BINDINGS_PRUNE = True
 
 
-def _disjunctions_dead(bindings: Bindings) -> bool:
-    """True if BINDINGS' disjunctions cannot all hold together. Sound, not
-    complete: an alternative is only ever discarded for a reason that rules
-    it out under every grounding.
+def _disjunction_domains(bindings: Bindings):
+    """None if BINDINGS' disjunctions cannot all hold together, else the
+    domains they imply: {variable root: set of the objects it may still
+    take}; a variable that is absent is not restricted by any disjunction.
+    Sound, not complete: an alternative is only ever discarded for a reason
+    that rules it out under every grounding, so None is never returned for
+    live bindings and a domain never leaves out an object the variable could
+    take.
 
     First each alternative is checked against the bindings as they are now.
     (Bindings does that when a disjunction is added and in assume(), but not
@@ -562,7 +571,7 @@ def _disjunctions_dead(bindings: Bindings) -> bool:
     until nothing changes. The bindings are dead if a disjunction is left
     with no alternative."""
     if not bindings.disjunctions:
-        return False
+        return {}
     nodes = bindings.nodes
     resolved = {}               # symbol -> (root, root's node): each symbol is looked up once
 
@@ -599,10 +608,9 @@ def _disjunctions_dead(bindings: Bindings) -> bool:
             else:
                 alternatives.append(pins)
         if not alternatives:
-            return True
+            return None
         disjunctions.append(alternatives)
-    if len(disjunctions) < 2:
-        return False            # nothing for the alternatives to conflict with
+    # One disjunction has nothing to conflict with, but it still gives domains (one pass).
     domains = {}                # variable -> the objects it may still take (absent: any)
     changed = True
     while changed:
@@ -611,7 +619,7 @@ def _disjunctions_dead(bindings: Bindings) -> bool:
             alive = [pins for pins in alternatives
                      if all(obj in domains.get(var, (obj,)) for var, obj in pins.items())]
             if not alive:
-                return True
+                return None
             if len(alive) < len(alternatives):
                 disjunctions[i], changed = alive, True
             for var in set(alive[0]).intersection(*alive[1:]):
@@ -620,7 +628,40 @@ def _disjunctions_dead(bindings: Bindings) -> bool:
                     allowed &= domains[var]     # not empty: every alive alternative pins var inside it
                 if allowed != domains.get(var):
                     domains[var], changed = allowed, True
-    return False
+    return domains
+
+
+def _disjunctions_dead(bindings: Bindings) -> bool:
+    """True if BINDINGS' disjunctions cannot all hold together (see _disjunction_domains)."""
+    return _disjunction_domains(bindings) is None
+
+
+# Optional, on top of the early bindings test: the heuristic respects
+# the domains above. h_add prices a lifted open goal at its cheapest matching ground fact,
+# and until now "matching" only looked at variables bound to one object. A variable that a
+# disjunctive binding restricts to several objects (with two robots per side on handoff:
+# "r is one of the right robots", from the link of reaches(r, goal)) counted as free, so
+# holding(r, item) was priced at 1, the cost for a left robot, where 3 is right. Each such
+# goal put f two below its true value and the search expanded those nodes first: 36,413 of
+# these goals on the 22,308 nodes expanded on handoff n=5 before the budget ran out
+# (counted on that run). With DOMAIN_H the minimum is taken only over
+# the objects in the variable's domain. The domains are the ones the bindings test has
+# just computed for the child (_bindings_dead stores them on the node), so the heuristic
+# adds no second pass over the disjunctions. Only the ranking changes: no node is dropped
+# because of it, so completeness is as before, and the plan returned may differ.
+# False restores the previous ranking.
+DOMAIN_H = True
+
+
+def _node_domains(node):
+    """NODE's domains (_disjunction_domains), computed at most once per node."""
+    domains = node.__dict__.get("_domains_cache")
+    if domains is None:
+        # Not stored by _bindings_dead: the initial node, or BINDINGS_PRUNE is off.
+        # Dead bindings (None) cannot be ranked better or worse by a domain: use none.
+        domains = _disjunction_domains(node.plan.bindings) or {}
+        node.__dict__["_domains_cache"] = domains
+    return domains
 
 
 class DeferredFlawType(Enum):
@@ -717,8 +758,14 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         return children
 
     def _bindings_dead(self, node: DeferredSearchNode) -> bool:
-        """True if NODE's disjunctive bindings cannot all hold (_disjunctions_dead)."""
-        return _disjunctions_dead(node.plan.bindings)
+        """True if NODE's disjunctive bindings cannot all hold (_disjunction_domains).
+        Otherwise the domains are kept on the node for the heuristic (DOMAIN_H): stored
+        in __dict__ like the ranking key, so they take no part in __eq__ or __hash__."""
+        domains = _disjunction_domains(node.plan.bindings)
+        if domains is None:
+            return True
+        node.__dict__["_domains_cache"] = domains
+        return False
 
     def _static_dead(self, node: DeferredSearchNode) -> bool:
         """True if an open goal on a static fluent has no way to be linked

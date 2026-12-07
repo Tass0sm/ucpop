@@ -10,8 +10,10 @@ Lifted goals: an agenda goal's arguments are action parameters of its step,
 which may be bound (a constant), unbound, or codesignated with other
 arguments. Its cost is the minimum over the ground facts that match: bound
 arguments must equal, arguments sharing a binding root must equal each other,
-and unbound ones are free. (Noncodesignations are ignored, which can only
-lower the estimate.) Negative literals and equalities cost 0, as in the delete
+and unbound ones are free, or, when the caller passes the domains that the
+plan's disjunctive bindings imply (deferred._disjunction_domains), free
+within their domain. (Noncodesignations are ignored, which can only lower the
+estimate.) Negative literals and equalities cost 0, as in the delete
 relaxation.
 
 Computed once per problem; per-node evaluation is a sum of cached lookups.
@@ -99,8 +101,9 @@ class AddHeuristic:
                     for e in action.effects if e.value.is_true()]
             yield tuple(pre), tuple(adds)
 
-    def goal_cost(self, q, step_id, bindings):
-        """Cost of open goal Q of step STEP_ID under BINDINGS."""
+    def goal_cost(self, q, step_id, bindings, domains=None):
+        """Cost of open goal Q of step STEP_ID under BINDINGS. DOMAINS, if given,
+        maps a variable root to the frozenset of object names it may still take."""
         total = 0
         for l in _literals(q):
             if l.is_not() or l.is_equals() or l.node_type != OperatorKind.FLUENT_EXP:
@@ -113,6 +116,8 @@ class AddHeuristic:
                     g = bindings.get_grounding(root)
                     if g is not None:
                         pattern.append(("c", _name(g.object() if hasattr(g, "object") else g)))
+                    elif domains and root in domains:
+                        pattern.append(("v", roots.setdefault(root, len(roots)), domains[root]))
                     else:
                         pattern.append(("v", roots.setdefault(root, len(roots))))
                 else:
@@ -128,13 +133,19 @@ class AddHeuristic:
             best = math.inf
             for args, c in self.by_fluent.get(fluent, ()):
                 seen = {}
-                if all((args[i] == p[1]) if p[0] == "c" else seen.setdefault(p[1], args[i]) == args[i]
+                # ("c", name): must equal; ("v", k): equal to the other k's; ("v", k, names): and in names
+                if all((args[i] == p[1]) if p[0] == "c"
+                       else (seen.setdefault(p[1], args[i]) == args[i] and (len(p) == 2 or args[i] in p[2]))
                        for i, p in enumerate(pattern)):
                     best = min(best, c)
             self._cache[key] = best
         return self._cache[key]
 
-    def __call__(self, node):
-        """h of a search node: sum over its agenda goals."""
+    def __call__(self, node, domains=None):
+        """h of a search node: sum over its agenda goals. DOMAINS, if given, is
+        {variable root: set of objects} from the node's disjunctive bindings."""
         b = node.plan.bindings
-        return sum(self.goal_cost(q, step.id, b) for q, step in node.agenda)
+        if domains:
+            domains = {root: frozenset(_name(o.object() if hasattr(o, "object") else o) for o in objs)
+                       for root, objs in domains.items()}
+        return sum(self.goal_cost(q, step.id, b, domains) for q, step in node.agenda)
