@@ -743,17 +743,21 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         return False
 
     def _static_linkable(self, node, start, q, step) -> bool:
-        """Whether static goal Q of STEP gets any child from the initial step."""
+        """Whether some initial fact unifies with static goal Q of STEP."""
         matches = []
         for e in self._start_effects(start, q.fluent().name):
             u = most_general_unification(q, step.id, e, 0, node.plan.bindings)
             if u is not None:
                 matches.append((e, u))
-        if not matches:
-            return False
-        if any(not u for _, u in matches):
-            return True                  # links with no commitment
-        return bool(self._link_children(node, matches, lambda e, u: node.with_reused_step(start, q, step, e, u)))
+        # Some initial fact unifies with the goal, each on its own. Earlier
+        # versions went on from here to build the linked child
+        # (_link_children) and called the goal unlinkable if that gave none.
+        # That never happened on any benchmark instance once the bindings
+        # test above runs (every drop came from "no match"), and building
+        # the child was most of the search time with two robots per side:
+        # 69 of 100 s on handoff n=4. A node kept here that the stricter
+        # test would have dropped is found dead when its goal is expanded.
+        return bool(matches)
 
     def _start_effects(self, start, fluent):
         """The initial step's effects on FLUENT, in _effect_sort_key order."""
