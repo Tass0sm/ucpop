@@ -94,7 +94,7 @@ class Bindings:
         for disjunction in self.disjunctions:
             if any(self.entails(a) for a in disjunction):
                 continue
-            alive = [a for a in disjunction if self._assume_constraints(a) is not None]
+            alive = [a for a in disjunction if self._consistent_with(a)]
             if not alive:
                 return None
             if len(alive) == 1:
@@ -102,6 +102,26 @@ class Bindings:
                 return rest.assume(alive[0])
             kept.append(frozenset(alive))
         return replace(self, disjunctions=frozenset(kept))
+
+    def _consistent_with(self, constraints: Unifier) -> bool:
+        """Whether _assume_constraints(CONSTRAINTS) is not None. The same
+        checks on the same evolving union-find, but on one dict copied on
+        first write, rather than a new Bindings per constraint (that copy
+        was most of DeferredPOP's search time on handoff)."""
+        nodes, copied = self.nodes, False
+        for x, y, eq in constraints:
+            consistent, unifier = Bindings._can_unify(nodes, x, y) if eq else Bindings._can_divorce(nodes, x, y)
+            if not consistent:
+                return False
+            if unifier:
+                if not copied:
+                    nodes, copied = dict(nodes), True
+                for a, b, e in unifier:
+                    if e:
+                        Bindings._add_codesignation(nodes, set(), a, b)
+                    else:
+                        Bindings._add_noncodesignation(nodes, set(), a, b)
+        return True
 
     def with_disjunction(self, alternatives: list[Unifier]) -> Optional["Bindings"]:
         """These bindings requiring one of ALTERNATIVES, each a conjunction
@@ -160,7 +180,8 @@ class Bindings:
     @staticmethod
     def _get_repr(nodes: dict, x: Symbol) -> Tuple[Symbol, BindingNode]:
         root = Bindings._find(nodes, x)
-        return root, nodes.get(root, Bindings._make_node(x))
+        node = nodes.get(root)      # the fallback node only when needed
+        return root, node if node is not None else Bindings._make_node(x)
 
     @staticmethod
     def _can_unify(nodes: dict, x: Symbol, y: Symbol) -> Optional[Unifier]:

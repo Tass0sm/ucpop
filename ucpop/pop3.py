@@ -117,7 +117,7 @@ class POP3SearchNode(POP2SearchNode):
             new_goals.add((condition, a_add))
         new_agenda = self.agenda - {(q, a_need)} | new_goals
 
-        logger.info(f"Making plan using new action {action.name} with id {a_add.id} and unifier {unifier}")
+        logger.info("Making plan using new action %s with id %s and unifier %s", action.name, a_add.id, unifier)
         return self._make(new_plan, new_agenda), { "note": f"adding {a_add} for {q} in {a_need}" }
 
     def with_reused_step(self, a_add: PlanStep, q: FNode, a_need: PlanStep, effect, unifier: Unifier):
@@ -129,7 +129,8 @@ class POP3SearchNode(POP2SearchNode):
             new_agenda = new_agenda | {(condition, a_add)}
         new_plan = new_plan.with_used_effect(a_add, effect)
 
-        logger.info(f"Making plan reusing step: {a_add.action.name if a_add.action else None} with id {a_add.id} and unifier {unifier}")
+        logger.info("Making plan reusing step: %s with id %s and unifier %s",
+                    a_add.action.name if a_add.action else None, a_add.id, unifier)
         return self._make(new_plan, new_agenda), { "note": f"reusing step {a_add} for {q} in {a_need}" }
 
     def with_new_constraint(self, first_id: int, second_id: int, addressed_threat):
@@ -260,7 +261,7 @@ class POP3(POP2):
                           for child in self._link_children(node, unifying_effects(action.effects, node.plan.highest_id + 1),
                                                            lambda effect, unifier: node.with_new_step(action, q, a_need, effect, unifier))]
 
-        logger.info(f"Getting reusable steps for ({q}, {q_step_id}) under {node.plan.bindings}")
+        logger.info("Getting reusable steps for (%s, %s) under %s", q, q_step_id, node.plan.bindings)
 
         # possible plans when a_add is a reused step
         reused_step_plans = [child
@@ -329,10 +330,10 @@ class POP3(POP2):
         def pop3_daughters_fn(node):
             # step 2
             flaw, flaw_type = self._get_flaw(node)
-            logger.info(f"Addressing {flaw_type} {flaw}")
+            logger.info("Addressing %s %s", flaw_type, flaw)
             # step 3
             daughter_nodes_and_extras = self._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
-            logger.info(f"Num Daughters = {len(daughter_nodes_and_extras)}")
+            logger.info("Num Daughters = %d", len(daughter_nodes_and_extras))
             return daughter_nodes_and_extras, { "flaw_type": flaw_type }
 
         def pop3_rank_fn(node):

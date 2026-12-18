@@ -37,13 +37,14 @@ from functools import lru_cache
 
 import z3
 from frozendict import frozendict
-from unified_planning.model import FNode, Problem
+from unified_planning.model import Effect, FNode, Problem
 
 from ucpop.classes import PlanStep, POP3Plan as Plan
+from ucpop.heuristic import AddHeuristic
 from ucpop.pcop import DisjunctiveLinkNode, DisjunctiveLinking
 from ucpop.pop3 import POP3, POP3SearchNode, _effect_sort_key
-from ucpop.utils import initial_values_to_conjuncts
-from ucpop.variable import Bindings, Var, most_general_unification
+from ucpop.utils import effect_to_conjunct, initial_values_to_conjuncts
+from ucpop.variable import Bindings, UniversalVar, Var, most_general_unification, to_symbol, unify_args
 
 logger = logging.getLogger(__name__)
 
@@ -92,32 +93,171 @@ class Support:
     establishers: tuple[Establisher, ...]
 
 
-# TODO: merge establishers from the same step whose clobberers are the
-# same into one, under the disjunction of their conditions. The initial
-# state gets one establisher per object (e.g. r = robot_k), each repeating
-# the same clobberers, so the formula grows about n^3 on n-robot
-# pick-and-place (50k clobberer terms at n = 30, where z3 takes 25s);
-# merging should cut it by about a factor of n.
+class _Order:
+    """possibly_before/possibly_between of PLAN on step ids, as in BasePlan,
+    with each step's descendants found once per plan instead of by a DFS per
+    query."""
+
+    def __init__(self, plan: Plan):
+        self.adj = plan.adj_list
+        self._reach = {}
+
+    def reach(self, u: int) -> set:
+        """U and every step after it."""
+        r = self._reach.get(u)
+        if r is None:
+            r, stack = set(), [u]
+            while stack:
+                x = stack.pop()
+                if x not in r:
+                    r.add(x)
+                    stack.extend(self.adj.get(x, ()))
+            self._reach[u] = r
+        return r
+
+    def before(self, a: int, b: int) -> bool:
+        """BasePlan.possibly_before(step a, step b)."""
+        if a == b or a == -1 or b == 0:
+            return False
+        if a == 0 or b == -1:
+            return True
+        return b in self.adj and a not in self.reach(b)
+
+    def after(self, a: int, b: int) -> bool:
+        """BasePlan.possibly_after(step a, step b)."""
+        if a == b or a == 0 or b == -1:
+            return False
+        if a == -1 or b == 0:
+            return True
+        return a in self.adj and b not in self.reach(a)
+
+
+# step.action (or the start step's effects) -> (that object, its literals)
+_LITERALS = {}
+
+
+def _literals(step: PlanStep) -> tuple:
+    """(positive, fluent, atom) for each effect of STEP, in _effect_sort_key
+    order, the order compile_formula always visited them in. Cached per
+    action, since all its steps have the same effects."""
+    key = step.action if step.action is not None else step.effects
+    hit = _LITERALS.get(id(key))
+    if hit is not None and hit[0] is key:
+        return hit[1]
+    out = []
+    for e in sorted(step.effects, key=_effect_sort_key):
+        lit = effect_to_conjunct(e) if isinstance(e, Effect) else e
+        positive = not lit.is_not()
+        atom = lit if positive else lit.arg(0)
+        if not atom.is_fluent_exp():
+            raise ValueError(f"effect {e} of step {step.id} is not a literal")
+        out.append((positive, atom.fluent(), atom))
+    _LITERALS[id(key)] = (key, tuple(out))
+    return _LITERALS[id(key)][1]
+
+
+# (atom, step id) -> the atom's arguments as symbols (to_symbol)
+_SYMBOLS = {}
+
+
+def _symbols(atom: FNode, step_id: int) -> tuple | None:
+    """ATOM's arguments as ucpop symbols for step STEP_ID, or None if one is
+    a universally quantified variable (then unify_args does the work).
+    Cached across plans: it depends on nothing else."""
+    key = (atom, step_id)
+    syms = _SYMBOLS.get(key, False)
+    if syms is False:
+        syms = tuple(to_symbol(a, step_id) for a in atom.args)
+        if any(isinstance(x, UniversalVar) for x in syms):
+            syms = None
+        _SYMBOLS[key] = syms
+    return syms
+
+
+class _Views:
+    """For each symbol, (root, constant, noncodesignations) under BINDINGS,
+    as Bindings._get_repr finds them, looked up once per plan."""
+
+    def __init__(self, bindings: Bindings):
+        self.bindings = bindings
+        self.nodes = bindings.nodes
+        self.memo = {}
+
+    def __call__(self, x):
+        v = self.memo.get(x)
+        if v is None:
+            root = Bindings._find(self.nodes, x)
+            node = self.nodes.get(root)
+            if node is None:
+                node = Bindings._make_node(x)
+            v = self.memo[x] = (root, node.constant, node.noncodesignation)
+        return v
+
+    def unify(self, q: FNode, q_step_id: int, r: FNode, r_step_id: int):
+        """unify_args(q.args, q_step_id, r.args, r_step_id, bindings) for
+        atoms Q and R, with Bindings._can_unify on the cached views."""
+        xs, ys = _symbols(q, q_step_id), _symbols(r, r_step_id)
+        if xs is None or ys is None:
+            return unify_args(q.args, q_step_id, r.args, r_step_id, self.bindings)
+        result = []
+        for x, y in zip(xs, ys):
+            rx, cx, nx = self(x)
+            ry, cy, ny = self(y)
+            if rx == ry:
+                continue
+            if cx and cy and cx != cy:
+                return None
+            if rx in ny or ry in nx:
+                return None
+            result.append((x, y, True))
+        return result
+
+
+# Establishers from the same step whose clobberers are the same are merged
+# into one, under the disjunction of their conditions, in the z3 encoding
+# (_Encoding.support); the formula itself keeps one per unifier, since
+# holds, show_plan and compile_orderings read each condition as a
+# conjunction. The initial state gets one establisher per object (e.g.
+# r = robot_k), each repeating the same clobberers, so the encoding grew
+# about n^3 on n-robot pick-and-place.
 def compile_formula(plan: Plan) -> tuple[Support, ...]:
     """The formula, one Support for each precondition of each step that has
     a link. Establishers that cannot come before the step, and clobberers that
-    cannot come between, are left out."""
-    steps = sorted(plan.steps, key=lambda s: s.id)
+    cannot come between, are left out.
+
+    Same result as unifying the condition with every effect of every step
+    (most_general_unification), but only effects of the condition's fluent
+    are tried: effects are indexed by (polarity, fluent). A condition's
+    clobbering effects don't depend on the establisher, so they are unified
+    once per support, and orderings are looked up in _Order. Each
+    variable's binding root is found once per plan (_Views)."""
+    order = _Order(plan)
+    views = _Views(plan.bindings)
+    # (positive, fluent) -> [(step, atom)], by step id then effect order
+    index = {}
+    for s in sorted(plan.steps, key=lambda s: s.id):
+        for positive, fluent, atom in _literals(s):
+            index.setdefault((positive, fluent), []).append((s, atom))
+
     supports = []
     for q, c in sorted({(link.condition, link.step_c) for link in plan.links}, key=lambda p: (p[1].id, p[0].node_id)):
+        positive = not q.is_not()
+        atom = q if positive else q.arg(0)
+        # the effects unifying with not q, and under what (any establisher)
+        clobbering = [(t, k) for t, t_atom in index.get((not positive, atom.fluent()), ())
+                      if t.id not in (c.id, 0, -1) and (k := views.unify(atom, c.id, t_atom, t.id)) is not None]
+        clobberers_after = {}       # establisher step id -> its clobberers
         establishers = []
-        for s in steps:
-            if s.id in (c.id, -1) or not plan.possibly_before(s, c):
+        for s, s_atom in index.get((positive, atom.fluent()), ()):
+            if s.id in (c.id, -1) or not order.before(s.id, c.id):
                 continue
-            for e in sorted(s.effects, key=_effect_sort_key):
-                if (unifier := most_general_unification(q, c.id, e, s.id, plan.bindings)) is None:
-                    continue
-                clobberers = tuple(Clobberer(t.id, frozenset(k))
-                                   for t in steps
-                                   if t.id not in (s.id, c.id, 0, -1) and plan.possibly_between(t, s, c)
-                                   for e_t in sorted(t.effects, key=_effect_sort_key)
-                                   if (k := most_general_unification(~q, c.id, e_t, t.id, plan.bindings)) is not None)
-                establishers.append(Establisher(s.id, frozenset(unifier), clobberers))
+            if (unifier := views.unify(atom, c.id, s_atom, s.id)) is None:
+                continue
+            if (clobberers := clobberers_after.get(s.id)) is None:
+                clobberers = clobberers_after[s.id] = tuple(
+                    Clobberer(t.id, frozenset(k)) for t, k in clobbering
+                    if t.id != s.id and order.after(t.id, s.id) and order.before(t.id, c.id))
+            establishers.append(Establisher(s.id, frozenset(unifier), clobberers))
         supports.append(Support(q, c.id, tuple(establishers)))
     return tuple(supports)
 
@@ -138,18 +278,30 @@ def holds(formula: tuple[Support, ...], value, position) -> bool:
 
 class _Encoding:
     """FORMULA as z3 constraints, with a time for each step of PLAN and an
-    integer for each unbound variable, indexing the objects of PROBLEM."""
+    integer for each unbound variable, indexing the objects of PROBLEM.
 
-    def __init__(self, plan: Plan, formula: tuple[Support, ...], problem: Problem):
+    The terms are built through z3's C API and each is built once per
+    encoding (values, conditions, orderings and clobberer protections are
+    cached), but they are the same terms, created and asserted in the same
+    order, as z3.And/z3.Or over the formula would give: z3 hash-conses
+    terms, so the solver sees the same input and returns the same cores."""
+
+    def __init__(self, plan: Plan, formula: tuple[Support, ...], problem: Problem, track: bool = True):
+        """With TRACK false, the supports are asserted plainly rather than
+        tracked by support{i} literals, which z3 solves several times
+        faster (it can preprocess); tracked_solver() then gives a solver
+        whose unsat cores name the supports."""
         self.plan, self.problem = plan, problem
         self.index = {o: i for i, o in enumerate(problem.all_objects)}
         self.variables = {}
         self.solver = z3.Solver()
         self.time = {s.id: z3.Int(f"t{s.id}") for s in plan.steps}
+        self._ctx = z3.main_ctx()
+        self._values, self._conditions, self._before, self._protections = {}, {}, {}, {}
 
         self.solver.add(z3.Distinct(*self.time.values()))
         for u, vs in plan.adj_list.items():
-            self.solver.add(*(self.time[u] < self.time[v] for v in vs if v != u))
+            self.solver.add(*(self._lt(u, v) for v in vs if v != u))
 
         bindings = plan.bindings
         for x, node in bindings.nodes.items():
@@ -158,28 +310,105 @@ class _Encoding:
         for disjunction in bindings.disjunctions:
             self.solver.add(z3.Or([self.condition(a) for a in disjunction]))
 
-        for i, sp in enumerate(formula):
-            self.solver.assert_and_track(self.support(sp), z3.Bool(f"support{i}"))
+        if track:
+            for i, sp in enumerate(formula):
+                self.solver.assert_and_track(self.support(sp), z3.Bool(f"support{i}"))
+        else:
+            self._supports = [self.support(sp) for sp in formula]
+            self._base = list(self.solver.assertions())     # incl. the domains support() added
+            self.solver.add(*self._supports)
+
+    def tracked_solver(self) -> z3.Solver:
+        """A solver for an encoding built with TRACK false, with the same
+        constraints but each support tracked by a support{i} literal."""
+        solver = z3.Solver()
+        solver.add(*self._base)
+        for i, term in enumerate(self._supports):
+            solver.assert_and_track(term, z3.Bool(f"support{i}"))
+        return solver
 
     def value(self, x):
-        bindings = self.plan.bindings
-        root = bindings.find(x)
-        if (constant := bindings.get_grounding(root)) is not None:
-            return z3.IntVal(self.index[constant])
-        if root not in self.variables:
-            v = self.variables[root] = z3.Int(f"{root.name}{root.num}")
-            self.solver.add(z3.Or([v == self.index[o] for o in self.problem.objects(root.type)]))
-        return self.variables[root]
+        term = self._values.get(x)
+        if term is None:
+            bindings = self.plan.bindings
+            root = bindings.find(x)
+            if (constant := bindings.get_grounding(root)) is not None:
+                term = z3.IntVal(self.index[constant])
+            else:
+                if root not in self.variables:
+                    v = self.variables[root] = z3.Int(f"{root.name}{root.num}")
+                    self.solver.add(z3.Or([v == self.index[o] for o in self.problem.objects(root.type)]))
+                term = self.variables[root]
+            self._values[x] = term
+        return term
+
+    def _app(self, mk, terms):
+        """z3.And/z3.Or (MK = Z3_mk_and/Z3_mk_or) of z3 terms, without the
+        Python API's argument checks."""
+        args = (z3.Ast * len(terms))()
+        for i, a in enumerate(terms):
+            args[i] = a.as_ast()
+        return z3.BoolRef(mk(self._ctx.ref(), len(terms), args), self._ctx)
+
+    def _lt(self, u: int, v: int):
+        """time[u] < time[v]"""
+        term = self._before.get((u, v))
+        if term is None:
+            term = self._before[(u, v)] = z3.BoolRef(
+                z3.Z3_mk_lt(self._ctx.ref(), self.time[u].as_ast(), self.time[v].as_ast()), self._ctx)
+        return term
 
     def condition(self, condition):
-        return z3.And([(self.value(x) == self.value(y)) if eq else (self.value(x) != self.value(y)) for x, y, eq in condition])
+        # cached per condition object (formula conditions are shared frozensets)
+        hit = self._conditions.get(id(condition))
+        if hit is not None and hit[0] is condition:
+            return hit[1]
+        ref, terms = self._ctx.ref(), []
+        for x, y, eq in condition:
+            a, b = self.value(x), self.value(y)
+            # Python tries b's == / != first when b's class is a subclass of
+            # a's (an IntVal against an Int), so the original built (= b a)
+            if type(b) is not type(a) and isinstance(b, type(a)):
+                a, b = b, a
+            a, b = a.as_ast(), b.as_ast()
+            if eq:
+                terms.append(z3.BoolRef(z3.Z3_mk_eq(ref, a, b), self._ctx))
+            else:       # x != y is Distinct(x, y) in z3's Python API
+                pair = (z3.Ast * 2)(a, b)
+                terms.append(z3.BoolRef(z3.Z3_mk_distinct(ref, 2, pair), self._ctx))
+        term = self._app(z3.Z3_mk_and, terms)
+        if isinstance(condition, frozenset):
+            self._conditions[id(condition)] = (condition, term)
+        return term
+
+    def _protection(self, k: Clobberer, e: int, c: int):
+        """Not(condition of K) or K before E or K after C."""
+        hit = self._protections.get((id(k), e, c))
+        if hit is not None and hit[0] is k:
+            return hit[1]
+        negated = z3.BoolRef(z3.Z3_mk_not(self._ctx.ref(), self.condition(k.condition).as_ast()), self._ctx)
+        term = self._app(z3.Z3_mk_or, [negated, self._lt(k.step, e), self._lt(c, k.step)])
+        self._protections[(id(k), e, c)] = (k, term)
+        return term
 
     def support(self, sp: Support):
-        t = self.time
-        return z3.Or([z3.And(self.condition(e.condition), t[e.step] < t[sp.step],
-                             *(z3.Or(z3.Not(self.condition(k.condition)), t[k.step] < t[e.step], t[sp.step] < t[k.step])
-                               for k in e.clobberers))
-                      for e in sp.establishers])
+        """One of the establishers applies. Establishers from the same step
+        with the same clobberers (e.g. the start step's, one per object a
+        variable may be) are merged into one, under the disjunction of their
+        conditions: Or_i(C_i and T) is encoded as Or_i(C_i) and T, so the
+        ordering and protection terms T appear once per step instead of
+        once per establisher (Tassos's TODO above compile_formula)."""
+        c = sp.step
+        groups = {}     # (step, clobberers) -> conditions, in first-seen order
+        for e in sp.establishers:
+            groups.setdefault((e.step, e.clobberers), []).append(e.condition)
+        terms = []
+        for (step, clobberers), conditions in groups.items():
+            condition = (self.condition(conditions[0]) if len(conditions) == 1 else
+                         self._app(z3.Z3_mk_or, [self.condition(k) for k in conditions]))
+            terms.append(self._app(z3.Z3_mk_and, [condition, self._lt(step, c),
+                                                  *(self._protection(k, step, c) for k in clobberers)]))
+        return self._app(z3.Z3_mk_or, terms)
 
 
 def ground(plan: Plan, problem: Problem, keep=lambda v: False) -> Plan:
@@ -241,26 +470,74 @@ def _num_orderings(plan: Plan) -> int:
     return sum(1 for u, vs in plan.adj_list.items() if u not in (0, -1) for v in vs if v not in (0, -1))
 
 
+# Where the additive heuristic h (ucpop/heuristic.py) enters
+# the ranking key.
+#   "tb": (steps, orderings, commitments, h, agenda): h only breaks ties, so
+#         the first complete plan still has the fewest steps.
+#   "f":  (steps + h, orderings, commitments, agenda): VHPOP's A*-style form.
+#         h is not admissible (it adds up subgoal costs), so this form gives
+#         NO guarantee about the returned plan: not the fewest steps, and not
+#         the fewest orderings or commitments either, since those now only
+#         break ties in steps + h. The argument in the comment on
+#         _tie_break_key holds for "tb" only. Completeness is unaffected: h
+#         only reorders the queue.
+RANKING = "f"
+
+
 @dataclass(eq=True, frozen=True)
 class DeferredSearchNode(DisjunctiveLinkNode, POP3SearchNode):
     plan: Plan
+    _h = None       # set per planner on a subclass (DeferredPOP.__init__); not a dataclass field
 
     @classmethod
     def _make(cls, plan: Plan, agenda):
         return cls(plan, agenda, frozenset())
 
+    # With RANKING == "tb" (for "f" see the comment on RANKING: no guarantee):
     # Fewest steps, then fewest orderings, then fewest binding commitments.
     # An ordering, e.g. one a causal link adds, only removes executions, so
     # of two plans with the same steps the one with fewer orderings admits
     # at least as many. Neither count decreases along a branch, so the first
     # complete plan has the fewest of both.
     def _tie_break_key(self):
-        return (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
-                len(self.agenda))
+        # Cached on the (frozen) node: Bindings.commitments() walks every
+        # binding node. Stored in __dict__ directly, so it is not a field and
+        # takes no part in __eq__ or __hash__.
+        key = self.__dict__.get("_tie_break_key_cache")
+        if key is None:
+            h = type(self)._h(self) if type(self)._h is not None else 0
+            if RANKING == "f":
+                key = (len(self.plan.steps) + h, _num_orderings(self.plan), self.plan.bindings.commitments(),
+                       len(self.agenda))
+            else:
+                key = (len(self.plan.steps), _num_orderings(self.plan), self.plan.bindings.commitments(),
+                       h, len(self.agenda))
+            self.__dict__["_tie_break_key_cache"] = key
+        return key
+
+
+# Optional, on top of the steps + h ranking: a forward check on static
+# goals. An open goal on a fluent no action changes (e.g. `reaches`) can only be linked
+# from the initial step. Bindings only tighten and no step adds a static fact, so if no
+# initial fact can be linked now, none ever can and the node is dead. Such children are
+# dropped when generated instead of each costing an expansion later. The search spent 1,340
+# of 1,947 `reaches` expansions on them at table_handover n=4. Only dead nodes are
+# dropped, so the plan found should match the one without the check (checked, not assumed).
+# False switches the check off.
+STATIC_PRUNE = True
 
 
 class DeferredFlawType(Enum):
     UNPROTECTABLE = 0
+
+
+# Formulas with at least this many clobberer terms are first checked without
+# tracked supports. z3 then preprocesses them, and on pick_place n=16..20 that
+# check plus the core-finding one (if unsat) beats the tracked check alone;
+# on small formulas (handoff: < 100 terms, almost all unsat) setting up a
+# second solver costs more than it saves. Measured crossover: between
+# pick_place n=12 (2,904 terms) and n=16 (7,200).
+_PLAIN_FIRST = 4000
 
 
 class DeferredPOP(DisjunctiveLinking, POP3):
@@ -268,7 +545,14 @@ class DeferredPOP(DisjunctiveLinking, POP3):
     def __init__(self, problem: Problem):
         check_supported(problem)
         super().__init__(problem)
+        # Children are built with cls/type(self), so they keep this subclass and its heuristic.
+        self._node_cls = type("DeferredSearchNode", (DeferredSearchNode,), {"_h": AddHeuristic(problem)})
         self._unprotectable = lru_cache(maxsize=None)(self._unprotectable_supports)
+        # Fluents no action changes (e.g. `reaches`): only the initial step can support them.
+        self.static_dropped = 0             # children dropped by the static forward check (see below)
+        self._static_cache = {}             # (goal, step id, bindings) -> linkable (see _static_dead)
+        self._start_index = {}              # fluent -> initial step's effects on it (see _start_effects)
+        self._static = {f.name for f in problem.fluents} - {e.fluent.fluent().name for a in problem.actions for e in a.effects}
 
     def _create_initial_node(self) -> DeferredSearchNode:
         start_step = PlanStep(id=0, effects=initial_values_to_conjuncts(self.problem.initial_values))
@@ -277,7 +561,7 @@ class DeferredPOP(DisjunctiveLinking, POP3):
                     adj_list=frozendict({0: frozenset({-1})}),
                     bindings=Bindings.empty(),
                     links=frozenset())
-        return DeferredSearchNode(plan, frozenset((q, end_step) for q in end_step.preconditions), frozenset())
+        return self._node_cls(plan, frozenset((q, end_step) for q in end_step.preconditions), frozenset())
 
     def formula(self, plan: Plan) -> tuple[Support, ...]:
         return compile_formula(plan)
@@ -288,9 +572,17 @@ class DeferredPOP(DisjunctiveLinking, POP3):
         orderings alone are unsatisfiable, e.g. a link bound a variable
         against a disjunctive binding."""
         formula = compile_formula(plan)
-        solver = _Encoding(plan, formula, self.problem).solver
-        if solver.check() == z3.sat:
-            return None
+        if sum(len(e.clobberers) for sp in formula for e in sp.establishers) < _PLAIN_FIRST:
+            solver = _Encoding(plan, formula, self.problem).solver
+            if solver.check() == z3.sat:
+                return None
+        else:   # large: satisfiability first, untracked; tracked only for a core
+            encoding = _Encoding(plan, formula, self.problem, track=False)
+            if encoding.solver.check() == z3.sat:
+                return None
+            solver = encoding.tracked_solver()
+            if solver.check() == z3.sat:
+                raise RuntimeError("z3 disagrees with itself on the plan's formula")
         core = {str(b) for b in solver.unsat_core()}
         return tuple(sp for i, sp in enumerate(formula) if f"support{i}" in core)
 
@@ -309,8 +601,59 @@ class DeferredPOP(DisjunctiveLinking, POP3):
 
     def _get_daughter_nodes_for_flaw(self, node: DeferredSearchNode, flaw_type: Enum, flaw):
         if flaw_type == DeferredFlawType.UNPROTECTABLE:
-            return self._get_daughter_nodes_for_unprotectable(node, flaw)
-        return super()._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
+            children = self._get_daughter_nodes_for_unprotectable(node, flaw)
+        else:
+            children = super()._get_daughter_nodes_for_flaw(node, flaw_type, flaw)
+        if STATIC_PRUNE:
+            kept = [c for c in children if not self._static_dead(c[0])]
+            # Dropped children never reach the search, so its limit (children
+            # generated) doesn't see them. They are counted here so that a caller
+            # can hold this variant to the same budget as one without the check.
+            self.static_dropped += len(children) - len(kept)
+            children = kept
+        return children
+
+    def _static_dead(self, node: DeferredSearchNode) -> bool:
+        """True if an open goal on a static fluent has no way to be linked
+        under NODE's bindings, i.e. expanding it would give no children.
+        Same steps as POP3._get_daughter_nodes_for_opencond, restricted to
+        what can match a static goal: an existing link, or the initial
+        step's facts of that fluent (no action, so no other step, adds one)."""
+        start = None
+        for q, step in node.agenda:
+            if not (q.is_fluent_exp() and q.fluent().name in self._static):
+                continue
+            if any(l.condition == q and l.step_c.id == step.id for l in node.plan.links):
+                continue
+            # Linkability depends only on the goal and the bindings (the initial
+            # step never changes), so the answer is cached on exactly those.
+            key = (q, step.id, node.plan.bindings)
+            if key not in self._static_cache:
+                start = start or next(s for s in node.plan.steps if s.id == 0)
+                self._static_cache[key] = self._static_linkable(node, start, q, step)
+            if not self._static_cache[key]:
+                return True
+        return False
+
+    def _static_linkable(self, node, start, q, step) -> bool:
+        """Whether static goal Q of STEP gets any child from the initial step."""
+        matches = []
+        for e in self._start_effects(start, q.fluent().name):
+            u = most_general_unification(q, step.id, e, 0, node.plan.bindings)
+            if u is not None:
+                matches.append((e, u))
+        if not matches:
+            return False
+        if any(not u for _, u in matches):
+            return True                  # links with no commitment
+        return bool(self._link_children(node, matches, lambda e, u: node.with_reused_step(start, q, step, e, u)))
+
+    def _start_effects(self, start, fluent):
+        """The initial step's effects on FLUENT, in _effect_sort_key order."""
+        if fluent not in self._start_index:
+            self._start_index[fluent] = [e for e in sorted(start.effects, key=_effect_sort_key)
+                                         if e.is_fluent_exp() and e.fluent().name == fluent]
+        return self._start_index[fluent]
 
     def _get_daughter_nodes_for_unprotectable(self, node: DeferredSearchNode, supports):
         """A new step establishing one of the preconditions of SUPPORTS."""
